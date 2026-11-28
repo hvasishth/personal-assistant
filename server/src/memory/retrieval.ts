@@ -64,10 +64,29 @@ interface RetrievalPlan {
   currentMessageId?: string;
 }
 
-export async function buildPromptMessages(
+// One fact that survived fusion into the prompt — id (for scoring) + content
+// (for rendering).
+export interface FactHit {
+  id: string;
+  content: string;
+}
+
+// The structured grounding for one message: what each source returned, before
+// rendering. buildPromptMessages renders this into the system prompt; the
+// grounding eval scores it directly (did the right fact/turn land?).
+export interface Grounding {
+  parsed: ParsedQuery;
+  facts: FactHit[];
+  turns: TurnRow[];
+}
+
+// Retrieve the grounding for a message — the ONE query path. A single parse plus
+// a single embedding batch feed both filter-aware sources. This is exactly the
+// retrieval the chat runs; buildPromptMessages renders it, the eval scores it.
+export async function retrieveGrounding(
   deps: RetrievalDeps,
   args: RetrievalArgs,
-): Promise<ChatMessage[]> {
+): Promise<Grounding> {
   const now = new Date();
   const recentContext = recentUserContext(args.history, args.userMessage);
 
@@ -88,10 +107,18 @@ export async function buildPromptMessages(
   };
 
   // Two filter-aware sources, fed from the same parse, fused with the same RRF.
-  const [facts, recallTurns] = await Promise.all([
+  const [facts, turns] = await Promise.all([
     retrieveFacts(deps, plan),
     retrieveRecallTurns(deps, plan),
   ]);
+  return { parsed, facts, turns };
+}
+
+export async function buildPromptMessages(
+  deps: RetrievalDeps,
+  args: RetrievalArgs,
+): Promise<ChatMessage[]> {
+  const { parsed, facts, turns } = await retrieveGrounding(deps, args);
 
   // Observable: the parsed window and what each source returned.
   log.info("[recall] query:", args.userMessage);
@@ -102,13 +129,13 @@ export async function buildPromptMessages(
     JSON.stringify(parsed.keyTerms),
   );
   log.info(
-    `[recall] ${facts.length} fact(s), ${recallTurns.length} turn(s):`,
-    recallTurns.map((t) => `${t.ts.slice(0, 10)}·${t.speaker}·${t.id.slice(0, 8)}`).join(", ") ||
+    `[recall] ${facts.length} fact(s), ${turns.length} turn(s):`,
+    turns.map((t) => `${t.ts.slice(0, 10)}·${t.speaker}·${t.id.slice(0, 8)}`).join(", ") ||
       "(none)",
   );
 
   return [
-    { role: "system", content: buildSystemPrompt(facts, recallTurns) },
+    { role: "system", content: buildSystemPrompt(facts, turns) },
     ...toChatMessages(args.history),
   ];
 }
@@ -116,11 +143,11 @@ export async function buildPromptMessages(
 // Facts source: hybrid search over the distilled `facts` store. Parse-aware on
 // the lexical side (key terms), context-aware on the vector side, and with NO
 // hard time filter — facts are the always-on profile layer. Fuses the three
-// ranked lists with the shared RRF and returns the top contents.
+// ranked lists with the shared RRF and returns the top hits (id + content).
 async function retrieveFacts(
   deps: RetrievalDeps,
   plan: RetrievalPlan,
-): Promise<string[]> {
+): Promise<FactHit[]> {
   const { userId, parsed, messageEmbedding, contextEmbedding } = plan;
   const lexText = parsed.keyTerms.length > 0 ? parsed.keyTerms.join(" ") : plan.userMessage;
 
@@ -130,9 +157,9 @@ async function retrieveFacts(
     contextEmbedding ? searchSimilarFacts(deps.pool, userId, contextEmbedding, PER_SOURCE) : [],
   ]);
 
-  const contentById = new Map<string, string>();
+  const byId = new Map<string, FactHit>();
   for (const f of [...lexical, ...messageMatches, ...contextMatches]) {
-    contentById.set(f.id, f.content);
+    byId.set(f.id, { id: f.id, content: f.content });
   }
   const fusedIds = reciprocalRankFusion<FactRow>(
     [
@@ -144,8 +171,8 @@ async function retrieveFacts(
   ).slice(0, MAX_FACTS);
 
   return fusedIds
-    .map((id) => contentById.get(id))
-    .filter((c): c is string => c !== undefined);
+    .map((id) => byId.get(id))
+    .filter((f): f is FactHit => f !== undefined);
 }
 
 // Recall-turns source: time-filtered hybrid search over the raw turn corpus.
@@ -190,7 +217,7 @@ function recentUserContext(
   return userTurns.slice(-CONTEXT_TURNS).join("\n");
 }
 
-function buildSystemPrompt(facts: string[], recallTurns: TurnRow[]): string {
+function buildSystemPrompt(facts: FactHit[], recallTurns: TurnRow[]): string {
   const instructions =
     "You are a helpful personal assistant. Answer the user's latest message " +
     "using the conversation so far, the known facts about the user, and any " +
@@ -200,7 +227,7 @@ function buildSystemPrompt(facts: string[], recallTurns: TurnRow[]): string {
     "doesn't cover something, say so or answer normally.";
   const sections = [instructions];
   if (facts.length > 0) {
-    sections.push("Known facts about the user:\n" + facts.map((f) => `- ${f}`).join("\n"));
+    sections.push("Known facts about the user:\n" + facts.map((f) => `- ${f.content}`).join("\n"));
   }
   if (recallTurns.length > 0) {
     sections.push(

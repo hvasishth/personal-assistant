@@ -28,6 +28,11 @@ import { ingestClaudeExport, ingestNotesFolder } from "../recall/ingest";
 import { backfillEmbeddings } from "../recall/backfill";
 import { runRecall } from "../recall/pipeline";
 import { runEval, formatEval, type GoldenQuestion } from "../recall/eval";
+import {
+  runGroundingEval,
+  formatGroundingEval,
+  type GroundingGolden,
+} from "../memory/grounding-eval";
 import type { RetrievalMode } from "../recall/types";
 
 const MODES: RetrievalMode[] = ["hybrid", "vector", "lexical", "hybrid_no_time"];
@@ -95,6 +100,29 @@ function parseGolden(raw: string): GoldenQuestion[] {
   return out;
 }
 
+function parseGroundingGolden(raw: string): GroundingGolden[] {
+  const data: unknown = JSON.parse(raw);
+  const list: unknown = Array.isArray(data)
+    ? data
+    : typeof data === "object" && data !== null && Array.isArray((data as Record<string, unknown>).questions)
+      ? (data as Record<string, unknown>).questions
+      : [];
+  const strs = (x: unknown): string[] =>
+    Array.isArray(x) ? x.filter((v): v is string => typeof v === "string") : [];
+  const out: GroundingGolden[] = [];
+  for (const item of list as unknown[]) {
+    if (typeof item !== "object" || item === null) continue;
+    const o = item as Record<string, unknown>;
+    if (typeof o.question !== "string") continue;
+    out.push({
+      question: o.question,
+      expectedFactIds: strs(o.expectedFactIds),
+      expectedTurnIds: strs(o.expectedTurnIds),
+    });
+  }
+  return out;
+}
+
 function usage(): void {
   console.log(
     [
@@ -104,6 +132,7 @@ function usage(): void {
       "  backfill [--user <email>]",
       '  ask      "<question>" [--user <email>] [--mode <mode>] [--top <k>]',
       "  eval     [--golden <path>] [--user <email>] [--answers]",
+      "  eval-grounding [--golden <path>] [--user <email>]",
       "",
       `  modes: ${MODES.join(" | ")}`,
     ].join("\n"),
@@ -211,6 +240,24 @@ async function main(): Promise<void> {
           { withAnswers: flags.answers === true },
         );
         console.log(formatEval(result));
+        break;
+      }
+
+      case "eval-grounding": {
+        const goldenPath = flagStr(flags, "golden") ?? "eval/golden-grounding.json";
+        const raw = await readFile(goldenPath, "utf8");
+        const golden = parseGroundingGolden(raw);
+        if (golden.length === 0) {
+          console.error(`no questions found in ${goldenPath}`);
+          process.exitCode = 1;
+          return;
+        }
+        const result = await runGroundingEval(
+          { pool, embeddingProvider, llmProvider },
+          userId,
+          golden,
+        );
+        console.log(formatGroundingEval(result));
         break;
       }
 
