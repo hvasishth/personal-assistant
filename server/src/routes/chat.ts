@@ -13,7 +13,27 @@ import {
 import { autoTitleConversation } from "../conversations/title";
 import { extractAndStoreFacts } from "../memory/extract";
 import { buildPromptMessages } from "../memory/retrieval";
+import { setTurnEmbedding } from "../recall/repo";
 import { log } from "../logger";
+
+// Embed a stored chat turn into the recall corpus, in the background. Live chat
+// writes a message with no embedding, so the recall pipeline's vector arm can't
+// see it until it's embedded here (lexical + time search works regardless). The
+// message row already exists; we only fill its embedding. Fire-and-forget — it
+// owns its errors and must never delay or break the chat response.
+async function embedTurnIntoCorpus(
+  pool: Pool,
+  embeddingProvider: EmbeddingProvider,
+  messageId: string,
+  content: string,
+): Promise<void> {
+  try {
+    const [vec] = await embeddingProvider.embed([content]);
+    if (vec) await setTurnEmbedding(pool, messageId, vec, embeddingProvider.name);
+  } catch (err) {
+    log.warn("[recall] turn embed failed:", err);
+  }
+}
 
 // POST /api/chat
 //   body: { conversationId: string,
@@ -87,6 +107,10 @@ export function makeChatRoute(
       { userId, content, sourceMessageId: userMessageId },
     );
 
+    // Also embed this user turn into the recall corpus so future questions can
+    // retrieve it semantically (not just lexically). Background, like above.
+    void embedTurnIntoCorpus(pool, embeddingProvider, userMessageId, content);
+
     // SSE handshake. These headers turn the response into an event stream the
     // browser keeps open.
     res.writeHead(200, {
@@ -128,8 +152,8 @@ export function makeChatRoute(
     // Today it returns the history verbatim; it's where retrieval plugs in.
     const history = await loadHistory(pool, conversationId);
     const promptMessages = await buildPromptMessages(
-      { pool, embeddingProvider },
-      { userId, conversationId, history, userMessage: content },
+      { pool, embeddingProvider, llmProvider },
+      { userId, conversationId, history, userMessage: content, currentMessageId: userMessageId },
     );
 
     log.debug("chat request:", promptMessages.length, "message(s) in context");
@@ -176,6 +200,11 @@ export function makeChatRoute(
             status: completed ? "complete" : "incomplete",
           });
           await touchConversation(pool, conversationId);
+          // Embed the assistant turn into the recall corpus too (background), so
+          // later recall can surface what the assistant said, not just the user.
+          if (completed) {
+            void embedTurnIntoCorpus(pool, embeddingProvider, assistantMessageId, replyText);
+          }
         } catch (err) {
           log.error("failed to persist assistant message:", err);
         }
