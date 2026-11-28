@@ -4,7 +4,7 @@ import {
   searchTurnsVector,
   hydrateTurns,
   type TimeRange,
-} from "./repo";
+} from "../db/messages";
 import { reciprocalRankFusion, DEFAULT_RRF_K } from "./fuse";
 import type { ParsedQuery, RetrievalMode, TurnRow } from "./types";
 

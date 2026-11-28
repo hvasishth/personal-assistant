@@ -13,7 +13,7 @@
 import { writeFile } from "node:fs/promises";
 import { loadConfig } from "../src/config";
 import { createPool } from "../src/db";
-import { getOrCreateCliUser } from "../src/recall/repo";
+import { getOrCreateCliUser } from "../src/db/users";
 
 // A pinned filter (fixed ParsedQuery fields) makes a question's retrieval
 // ablation deterministic — the eval uses it instead of the LLM parser.

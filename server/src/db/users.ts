@@ -4,7 +4,7 @@
 // Note: Postgres BIGINT comes back as a string in node-postgres (JS numbers
 // can't safely hold the full 64-bit range), so `id`/`user_id` are strings.
 
-import type { Pool } from "../db";
+import type { Pool } from "./index";
 
 export interface UserRow {
   id: string;
@@ -78,4 +78,26 @@ export async function findSessionUser(
 
 export async function deleteSession(pool: Pool, token: string): Promise<void> {
   await pool.query(`DELETE FROM sessions WHERE token = $1`, [token]);
+}
+
+// Get-or-create a user to own a CLI-ingested corpus. The password hash is a
+// disabled sentinel (no interactive login for this account); auth still works
+// for real signups. Returns the user id as a string (BIGINT -> string).
+export async function getOrCreateCliUser(
+  pool: Pool,
+  email: string,
+): Promise<string> {
+  await pool.query(
+    `INSERT INTO users (email, password_hash)
+     VALUES ($1, 'cli$disabled')
+     ON CONFLICT (email) DO NOTHING`,
+    [email],
+  );
+  const { rows } = await pool.query<{ id: string }>(
+    `SELECT id FROM users WHERE email = $1`,
+    [email],
+  );
+  const row = rows[0];
+  if (!row) throw new Error(`could not get-or-create CLI user ${email}`);
+  return row.id;
 }

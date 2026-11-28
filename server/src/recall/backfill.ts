@@ -1,6 +1,6 @@
 import type { Pool } from "../db";
 import type { EmbeddingProvider } from "../embeddings/types";
-import { listUnembeddedTurns, setTurnEmbedding } from "./repo";
+import { listUnembeddedTurns, setTurnEmbedding } from "../db/messages";
 
 // Embed any turns that have content but no vector yet — live-chat messages, or
 // turns ingested while the embed provider was down. Makes them searchable by

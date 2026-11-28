@@ -1,8 +1,8 @@
 import type { ChatMessage, LLMProvider } from "../llm/types";
 import type { EmbeddingProvider } from "../embeddings/types";
 import type { Pool } from "../db";
-import type { MessageRow } from "../conversations/repo";
-import { searchSimilarFacts, searchFactsByText, type FactRow } from "./repo";
+import type { MessageRow } from "../db/messages";
+import { searchSimilarFacts, searchFactsByText, type FactRow } from "../db/facts";
 import { parseQuery } from "../recall/queryParse";
 import { retrieveTurns } from "../recall/retrieve";
 import { reciprocalRankFusion, DEFAULT_RRF_K } from "../recall/fuse";

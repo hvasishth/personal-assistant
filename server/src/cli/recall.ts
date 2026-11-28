@@ -23,7 +23,7 @@ import { setLogLevel } from "../logger";
 import { createPool } from "../db";
 import { createLlmProvider } from "../llm";
 import { createEmbeddingProvider } from "../embeddings";
-import { getOrCreateCliUser } from "../recall/repo";
+import { getOrCreateCliUser } from "../db/users";
 import { ingestClaudeExport, ingestNotesFolder } from "../recall/ingest";
 import { backfillEmbeddings } from "../recall/backfill";
 import { runRecall } from "../recall/pipeline";

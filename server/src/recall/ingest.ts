@@ -9,7 +9,8 @@ import { join, extname, basename } from "node:path";
 import { createHash } from "node:crypto";
 import type { Pool } from "../db";
 import type { EmbeddingProvider } from "../embeddings/types";
-import { insertTurn, upsertIngestConversation } from "./repo";
+import { insertTurn } from "../db/messages";
+import { upsertIngestConversation } from "../db/conversations";
 import { log } from "../logger";
 
 const MAX_TURN_CHARS = 3200; // ~800 tokens at ~4 chars/token — the split threshold

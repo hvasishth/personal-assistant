@@ -1,6 +1,6 @@
 import type { ChatMessage, LLMProvider } from "../llm/types";
 import type { Pool } from "../db";
-import { getConversationTitle, setConversationTitleIfNull } from "./repo";
+import { getConversationTitle, setConversationTitleIfNull } from "../db/conversations";
 import { log } from "../logger";
 
 // Auto-titling: generate a short conversation title from the first user message

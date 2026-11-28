@@ -11,7 +11,7 @@ import { setLogLevel } from "../src/logger";
 import { createPool } from "../src/db";
 import { createLlmProvider } from "../src/llm";
 import { createEmbeddingProvider } from "../src/embeddings";
-import { getOrCreateCliUser } from "../src/recall/repo";
+import { getOrCreateCliUser } from "../src/db/users";
 import { buildPromptMessages } from "../src/memory/retrieval";
 
 const QUESTIONS = [

@@ -6,7 +6,7 @@
 
 import { loadConfig } from "../src/config";
 import { createPool } from "../src/db";
-import { getOrCreateCliUser } from "../src/recall/repo";
+import { getOrCreateCliUser } from "../src/db/users";
 
 async function main(): Promise<void> {
   const config = loadConfig();

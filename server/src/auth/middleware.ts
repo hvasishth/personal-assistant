@@ -6,7 +6,7 @@
 
 import type { Request, Response, NextFunction } from "express";
 import type { Pool } from "../db";
-import { findSessionUser } from "./repo";
+import { findSessionUser } from "../db/users";
 import { readSessionCookie } from "./cookie";
 
 // Augment Express's Request so the attached user is typed, not `any`.

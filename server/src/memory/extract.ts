@@ -1,7 +1,7 @@
 import type { ChatMessage, LLMProvider } from "../llm/types";
 import type { EmbeddingProvider } from "../embeddings/types";
 import type { Pool } from "../db";
-import { insertFact, searchSimilarLiveFacts, supersedeFact } from "./repo";
+import { insertFact, searchSimilarLiveFacts, supersedeFact } from "../db/facts";
 import { log } from "../logger";
 
 // The ingestion half of the memory pipeline (the retrieval half is in

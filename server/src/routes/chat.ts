@@ -4,16 +4,18 @@ import type { Pool } from "../db";
 import type { EmbeddingProvider } from "../embeddings/types";
 import {
   getOrCreateConversation,
+  touchConversation,
+} from "../db/conversations";
+import {
   insertUserMessage,
   findMessageById,
   loadHistory,
   upsertAssistantMessage,
-  touchConversation,
-} from "../conversations/repo";
+} from "../db/messages";
 import { autoTitleConversation } from "../conversations/title";
 import { extractAndStoreFacts } from "../memory/extract";
 import { buildPromptMessages } from "../memory/retrieval";
-import { setTurnEmbedding } from "../recall/repo";
+import { setTurnEmbedding } from "../db/messages";
 import { log } from "../logger";
 
 // Embed a stored chat turn into the recall corpus, in the background. Live chat

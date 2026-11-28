@@ -1,15 +1,106 @@
-// Data access for the recall pipeline. Plain parameterized SQL over the turn
-// corpus (`messages` + `conversations`). Three concerns live here: the two
-// filtered searches (lexical, vector), hydrating fused ids into full turns, and
-// the corpus writes ingest/backfill need.
+// Data access for the `messages` table — the single home for everything that
+// touches a message/turn. Two features share this table, which is exactly why
+// it's one file rather than split across folders:
+//   - chat: insert/read the turns of a live conversation (client-minted UUIDs,
+//     idempotent on id);
+//   - recall: search the turns as a corpus (time-filtered lexical + vector) and
+//     fill embeddings on ingest/backfill.
+//
+// Plain parameterized SQL — no ORM. UUIDs come back from node-postgres as
+// strings, and timestamptz as a Date, so time columns are cast ::text where a
+// string is wanted (see hydrateTurns).
 
-import type { Pool } from "../db";
-import type { ScoredTurn, TurnRow } from "./types";
+import type { Pool } from "./index";
+import { toVectorLiteral } from "./vector";
+import type { ScoredTurn, TurnRow } from "../recall/types";
 
-// pgvector wants a literal like '[0.1,0.2,0.3]'.
-export function toVectorLiteral(embedding: number[]): string {
-  return `[${embedding.join(",")}]`;
+export type Role = "user" | "assistant" | "system";
+
+// Whether an assistant turn finished streaming cleanly. User turns are always
+// "complete"; an assistant turn is "incomplete" if the stream dropped before
+// the provider signalled done (see routes/chat.ts).
+export type MessageStatus = "complete" | "incomplete";
+
+export interface MessageRow {
+  id: string;
+  conversation_id: string;
+  role: Role;
+  content: string;
+  status: MessageStatus;
+  created_at: string;
 }
+
+// ---------------------------------------------------------------------------
+// Chat: the turns of a live conversation.
+// ---------------------------------------------------------------------------
+
+// Insert the user's turn. Returns true if newly inserted, false if a row with
+// this id already existed (a duplicate request). The id is the idempotency key.
+export async function insertUserMessage(
+  pool: Pool,
+  msg: { id: string; conversationId: string; content: string },
+): Promise<boolean> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO messages (id, conversation_id, role, content)
+     VALUES ($1, $2, 'user', $3)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING id`,
+    [msg.id, msg.conversationId, msg.content],
+  );
+  return rows.length > 0;
+}
+
+export async function findMessageById(
+  pool: Pool,
+  id: string,
+): Promise<MessageRow | undefined> {
+  const { rows } = await pool.query<MessageRow>(
+    `SELECT id, conversation_id, role, content, status, created_at
+       FROM messages WHERE id = $1`,
+    [id],
+  );
+  return rows[0];
+}
+
+// All messages in a conversation, oldest first — the raw material for the prompt.
+export async function loadHistory(
+  pool: Pool,
+  conversationId: string,
+): Promise<MessageRow[]> {
+  const { rows } = await pool.query<MessageRow>(
+    `SELECT id, conversation_id, role, content, status, created_at
+       FROM messages
+      WHERE conversation_id = $1
+      ORDER BY created_at ASC, id ASC`,
+    [conversationId],
+  );
+  return rows;
+}
+
+// Save the assistant's reply and its status. Upsert on id so even a racing
+// duplicate request overwrites the same row rather than creating a second one,
+// and so regenerating an 'incomplete' turn replaces it (content + status).
+export async function upsertAssistantMessage(
+  pool: Pool,
+  msg: {
+    id: string;
+    conversationId: string;
+    content: string;
+    status: MessageStatus;
+  },
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO messages (id, conversation_id, role, content, status)
+     VALUES ($1, $2, 'assistant', $3, $4)
+     ON CONFLICT (id) DO UPDATE
+       SET content = EXCLUDED.content, status = EXCLUDED.status`,
+    [msg.id, msg.conversationId, msg.content, msg.status],
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Recall: the same turns as a searchable corpus.
+// ---------------------------------------------------------------------------
 
 // A time window with nullable, open-ended bounds. start is inclusive, end
 // exclusive — matching the spec's `ts >= start AND ts < end`.
@@ -23,10 +114,9 @@ interface SearchFilters {
   surfaces: string[]; // empty = any surface
 }
 
-// Lexical search (spec stage 2): time filter + full-text match in one query,
-// ranked by ts_rank_cd. websearch_to_tsquery parses a Google-ish query string
-// and, by default, requires every term to match — so one unusual word can
-// return zero rows. Returns at most `limit`, pre-ranked best-first.
+// Lexical search: time filter + full-text match in one query, ranked by
+// ts_rank_cd. websearch_to_tsquery ANDs its terms by default, so one unusual
+// word can return zero rows. Returns at most `limit`, pre-ranked best-first.
 export async function searchTurnsLexical(
   pool: Pool,
   userId: string,
@@ -55,9 +145,9 @@ export async function searchTurnsLexical(
   return rows.map((r) => ({ id: r.id, score: Number(r.score) }));
 }
 
-// Vector search (spec stage 3): the same time filter, ranked by cosine distance
-// to the question embedding. Score is reported as (1 - distance) so higher is
-// better, consistent with the lexical side; ranking itself uses list order.
+// Vector search: the same time filter, ranked by cosine distance to the question
+// embedding. Score is reported as (1 - distance) so higher is better, consistent
+// with the lexical side; ranking itself uses list order.
 export async function searchTurnsVector(
   pool: Pool,
   userId: string,
@@ -114,9 +204,9 @@ export async function hydrateTurns(
       WHERE m.id = ANY($1)`,
     [ids],
   );
-  const rowsById = new Map(rows.map((r) => [r.id, r]));
+  const byId = new Map(rows.map((r) => [r.id, r]));
   return ids
-    .map((id) => rowsById.get(id))
+    .map((id) => byId.get(id))
     .filter((r): r is NonNullable<typeof r> => r !== undefined)
     .map((r) => ({
       id: r.id,
@@ -171,34 +261,7 @@ export async function neighbourTurns(
   }));
 }
 
-// -------------------------------------------------------------------------
-// Corpus writes (used by ingest + the embed-backfill command)
-// -------------------------------------------------------------------------
-
-// Upsert a conversation with ingest provenance. Idempotent on the (client/
-// deterministic) id, so re-ingest updates metadata rather than duplicating.
-export async function upsertIngestConversation(
-  pool: Pool,
-  conv: {
-    id: string;
-    userId: string;
-    title: string | null;
-    source: string;
-    startedAt: string | null;
-  },
-): Promise<void> {
-  await pool.query(
-    `INSERT INTO conversations (id, user_id, title, source, started_at)
-     VALUES ($1, $2, $3, $4, $5)
-     ON CONFLICT (id) DO UPDATE
-       SET title = COALESCE(EXCLUDED.title, conversations.title),
-           source = EXCLUDED.source,
-           started_at = COALESCE(EXCLUDED.started_at, conversations.started_at)`,
-    [conv.id, conv.userId, conv.title, conv.source, conv.startedAt],
-  );
-}
-
-// Insert one turn. ON CONFLICT DO NOTHING (any unique: the id PK or the
+// Insert one turn (ingest). ON CONFLICT DO NOTHING (the id PK or the
 // content_hash) makes re-ingest a no-op. Returns true if a row was inserted.
 export async function insertTurn(
   pool: Pool,
@@ -269,26 +332,4 @@ export async function setTurnEmbedding(
     `UPDATE messages SET embedding = $2::vector, embedding_model = $3 WHERE id = $1`,
     [id, toVectorLiteral(embedding), model],
   );
-}
-
-// Get-or-create a user to own a CLI-ingested corpus. The password hash is a
-// disabled sentinel (no interactive login for this account); auth still works
-// for real signups. Returns the user id as a string (BIGINT -> string).
-export async function getOrCreateCliUser(
-  pool: Pool,
-  email: string,
-): Promise<string> {
-  await pool.query(
-    `INSERT INTO users (email, password_hash)
-     VALUES ($1, 'cli$disabled')
-     ON CONFLICT (email) DO NOTHING`,
-    [email],
-  );
-  const { rows } = await pool.query<{ id: string }>(
-    `SELECT id FROM users WHERE email = $1`,
-    [email],
-  );
-  const row = rows[0];
-  if (!row) throw new Error(`could not get-or-create CLI user ${email}`);
-  return row.id;
 }
