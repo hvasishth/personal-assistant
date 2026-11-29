@@ -62,7 +62,7 @@ export async function searchSimilarLiveFacts(
   limit: number,
 ): Promise<LiveFactMatch[]> {
   const { rows } = await pool.query<LiveFactMatch>(
-    `SELECT id, user_id, content, subject, created_at,
+    `SELECT id, user_id, content, subject, created_at::text AS created_at,
             embedding <=> $2::vector AS distance
        FROM facts
       WHERE user_id = $1
@@ -97,7 +97,7 @@ export async function searchSimilarFacts(
   limit: number,
 ): Promise<FactMatch[]> {
   const { rows } = await pool.query<FactMatch>(
-    `SELECT id, user_id, content, created_at,
+    `SELECT id, user_id, content, created_at::text AS created_at,
             embedding <=> $2::vector AS distance
        FROM facts
       WHERE user_id = $1 AND embedding IS NOT NULL
@@ -117,7 +117,7 @@ export async function searchFactsByText(
   limit: number,
 ): Promise<FactRow[]> {
   const { rows } = await pool.query<FactRow>(
-    `SELECT id, user_id, content, created_at
+    `SELECT id, user_id, content, created_at::text AS created_at
        FROM facts
       WHERE user_id = $1
         AND content_tsv @@ plainto_tsquery('english', $2)
@@ -133,7 +133,7 @@ export async function listFacts(
   userId: string,
 ): Promise<FactRow[]> {
   const { rows } = await pool.query<FactRow>(
-    `SELECT id, user_id, content, created_at
+    `SELECT id, user_id, content, created_at::text AS created_at
        FROM facts WHERE user_id = $1 ORDER BY created_at DESC`,
     [userId],
   );

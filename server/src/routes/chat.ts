@@ -172,9 +172,10 @@ export function makeChatRoute(
         } else if (ev.type === "done") {
           completed = true;
           sendEvent("done", { usage: ev.usage ?? null });
-        } else {
+        } else if (ev.type === "error") {
           sendEvent("error", { message: ev.message });
         }
+        // (tool_use events don't occur here — this path passes no tools.)
       }
     } catch (err) {
       // A thrown error (e.g. the parser stub, or an aborted fetch) lands here.

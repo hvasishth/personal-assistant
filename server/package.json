@@ -8,6 +8,7 @@
     "start": "tsx --env-file-if-exists=../.env src/index.ts",
     "recall": "tsx --env-file-if-exists=../.env src/cli/recall.ts",
     "admin": "tsx --env-file-if-exists=../.env src/cli/admin.ts",
+    "agent": "tsx --env-file-if-exists=../.env src/cli/agent.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
