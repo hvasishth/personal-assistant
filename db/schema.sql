@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS users (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Admin flag: only users with is_admin = true may authenticate to the admin
+-- inspector (/admin, /api/admin). Default false, so a normal signup is never an
+-- admin; mint one with `npm run admin -- create`. Additive (ALTER ADD COLUMN
+-- IF NOT EXISTS) per the convention above.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
+
 -- Opaque session tokens. DB-backed (rather than stateless JWTs) so you can
 -- see and revoke live sessions by looking at this table.
 CREATE TABLE IF NOT EXISTS sessions (

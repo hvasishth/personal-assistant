@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Admin — data inspector</title>
+    <style>
+      :root {
+        --bg: #0f1115; --panel: #171a21; --line: #272b34; --fg: #e6e8ec;
+        --muted: #9aa3b2; --accent: #6ea8fe; --ok: #58d08b; --warn: #e0a458; --err: #e06a6a;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0; background: var(--bg); color: var(--fg);
+        font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, sans-serif;
+      }
+      header {
+        display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap;
+        padding: 14px 18px; border-bottom: 1px solid var(--line); background: var(--panel);
+      }
+      h1 { font-size: 16px; margin: 0; font-weight: 600; }
+      .dev { color: var(--warn); font-size: 12px; }
+      #session { margin-left: auto; color: var(--muted); font-size: 13px; }
+      .link { background: none; border: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+      /* login */
+      .login { display: flex; justify-content: center; padding: 72px 18px; }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px; width: 320px; }
+      .card h2 { margin: 0 0 14px; font-size: 15px; }
+      .card input { display: block; width: 100%; margin-bottom: 10px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 9px 10px; font: inherit; }
+      .card button.primary { width: 100%; background: var(--accent); color: #0b1020; border: none; border-radius: 6px; padding: 9px; font: inherit; font-weight: 600; cursor: pointer; }
+      .err { color: var(--err); font-size: 13px; min-height: 18px; margin-top: 8px; }
+      .hint { color: var(--muted); font-size: 12px; margin-top: 12px; }
+      /* inspector */
+      .userbar { padding: 12px 18px 0; }
+      select, input[type="search"] { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font: inherit; }
+      input[type="search"] { min-width: 240px; }
+      .tabs { display: flex; gap: 4px; padding: 10px 18px 0; }
+      .tab { background: none; border: 1px solid transparent; border-bottom: none; color: var(--muted); padding: 8px 14px; cursor: pointer; border-radius: 6px 6px 0 0; font: inherit; }
+      .tab.active { color: var(--fg); background: var(--panel); border-color: var(--line); }
+      .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 18px; }
+      .wrap { padding: 0 18px 40px; }
+      .meta { color: var(--muted); font-size: 12px; margin: 10px 0; display: flex; gap: 12px; align-items: center; }
+      button.pg { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+      button.pg:disabled { opacity: .4; cursor: default; }
+      table { width: 100%; border-collapse: collapse; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+      th { color: var(--muted); font-weight: 600; font-size: 12px; position: sticky; top: 0; background: var(--bg); }
+      td.content { white-space: pre-wrap; max-width: 620px; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+      .pill { font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
+      .yes { color: var(--ok); } .no { color: var(--muted); opacity: .5; }
+      .super { color: var(--warn); }
+      .empty { color: var(--muted); padding: 24px 0; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Admin · data inspector</h1>
+      <span class="dev">browses every user's data — admins only</span>
+      <span id="session"></span>
+    </header>
+
+    <!-- Login gate (shown when not signed in as an admin). -->
+    <div class="login" id="login" style="display:none">
+      <form class="card" id="loginForm">
+        <h2>Admin sign in</h2>
+        <input id="email" type="email" placeholder="email" autocomplete="username" />
+        <input id="password" type="password" placeholder="password" autocomplete="current-password" />
+        <button class="primary" type="submit">Sign in</button>
+        <div class="err" id="loginError"></div>
+        <div class="hint">Admins are created with <code>npm run admin -- create</code>.</div>
+      </form>
+    </div>
+
+    <!-- Inspector (shown once signed in as an admin). -->
+    <div id="inspector" style="display:none">
+      <div class="userbar">user&nbsp;<select id="user"></select></div>
+      <nav class="tabs">
+        <button class="tab active" data-tab="facts">Facts</button>
+        <button class="tab" data-tab="turns">Turns</button>
+        <button class="tab" data-tab="conversations">Conversations</button>
+      </nav>
+      <div class="controls">
+        <input type="search" id="q" placeholder="search content…" />
+        <select id="surface" style="display:none"></select>
+      </div>
+      <div class="wrap">
+        <div class="meta">
+          <span id="count"></span>
+          <button class="pg" id="prev">‹ prev</button>
+          <button class="pg" id="next">next ›</button>
+        </div>
+        <div id="table"></div>
+      </div>
+    </div>
+
+    <script>
+      const state = { users: [], userId: null, tab: "facts", q: "", surface: "", limit: 50, offset: 0 };
+      const el = (id) => document.getElementById(id);
+      const short = (s) => (s ? String(s).slice(0, 8) : "");
+      const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+      const date = (s) => (s ? esc(String(s).slice(0, 16).replace("T", " ")) : "");
+      const emb = (b) => (b ? '<span class="yes">✓</span>' : '<span class="no">–</span>');
+      const idCell = (id) => `<span class="mono" title="${esc(id)}">${esc(short(id))}</span>`;
+
+      async function getJSON(url) {
+        const res = await fetch(url, { credentials: "same-origin" });
+        if (!res.ok) {
+          const e = new Error((await res.json().catch(() => ({}))).error || String(res.status));
+          e.status = res.status;
+          throw e;
+        }
+        return res.json();
+      }
+
+      // --- auth gate ---------------------------------------------------------
+      async function init() {
+        try {
+          const me = await getJSON("/api/admin/me");
+          showInspector(me.email);
+        } catch (e) {
+          showLogin(e.status === 403 ? "You're signed in, but not an admin." : "");
+        }
+      }
+
+      function wireLogout() {
+        const b = el("logout");
+        if (b) b.onclick = async () => { await fetch("/auth/logout", { method: "POST", credentials: "same-origin" }); init(); };
+      }
+
+      function showLogin(msg) {
+        el("inspector").style.display = "none";
+        el("login").style.display = "";
+        el("loginError").textContent = msg || "";
+        el("session").innerHTML = msg ? '<button class="link" id="logout">log out</button>' : "";
+        wireLogout();
+      }
+
+      function showInspector(email) {
+        el("login").style.display = "none";
+        el("inspector").style.display = "";
+        el("session").innerHTML = `signed in as ${esc(email)} · <button class="link" id="logout">log out</button>`;
+        wireLogout();
+        loadUsers().then(render).catch((e) => { el("table").innerHTML = `<div class="empty">failed to load: ${esc(e.message)}</div>`; });
+      }
+
+      el("loginForm").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        el("loginError").textContent = "";
+        const res = await fetch("/auth/login", {
+          method: "POST", credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: el("email").value.trim(), password: el("password").value }),
+        });
+        if (!res.ok) {
+          el("loginError").textContent = (await res.json().catch(() => ({}))).error || "sign in failed";
+          return;
+        }
+        init(); // re-check admin status with the new session
+      });
+
+      // --- inspector ---------------------------------------------------------
+      async function loadUsers() {
+        const { users } = await getJSON("/api/admin/users");
+        state.users = users;
+        const sel = el("user");
+        sel.innerHTML = users
+          .map((u) => `<option value="${u.id}">${esc(u.email)} — ${u.facts}f / ${u.turns}t / ${u.conversations}c</option>`)
+          .join("");
+        const evalUser = users.find((u) => u.email === "eval@local");
+        state.userId = (evalUser || users[0])?.id ?? null;
+        if (state.userId) sel.value = state.userId;
+      }
+
+      function setTab(tab) {
+        state.tab = tab; state.offset = 0; state.q = ""; state.surface = "";
+        el("q").value = "";
+        document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === tab));
+        el("q").style.display = tab === "conversations" ? "none" : "";
+        el("surface").style.display = tab === "turns" ? "" : "none";
+        render();
+      }
+
+      function pager(total) {
+        const from = total === 0 ? 0 : state.offset + 1;
+        const to = Math.min(state.offset + state.limit, total);
+        el("count").textContent = `${from}–${to} of ${total}`;
+        el("prev").disabled = state.offset === 0;
+        el("next").disabled = state.offset + state.limit >= total;
+      }
+
+      function table(headers, rowsHtml) {
+        if (!rowsHtml) return '<div class="empty">nothing here</div>';
+        return `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table>`;
+      }
+
+      async function render() {
+        if (!state.userId) { el("table").innerHTML = '<div class="empty">no users</div>'; return; }
+        const u = encodeURIComponent(state.userId);
+        if (state.tab === "facts") {
+          const d = await getJSON(`/api/admin/facts?userId=${u}&q=${encodeURIComponent(state.q)}&limit=${state.limit}&offset=${state.offset}`);
+          pager(d.total);
+          el("table").innerHTML = table(
+            ["emb", "subject", "content", "created", "flags", "id"],
+            d.rows.map((f) => `<tr>
+                <td>${emb(f.embedded)}</td>
+                <td>${esc(f.subject || "")}</td>
+                <td class="content">${esc(f.content)}</td>
+                <td class="mono">${date(f.created_at)}</td>
+                <td>${f.superseded_by ? '<span class="pill super">superseded</span>' : ""}${f.source_message_id ? ' <span class="pill">src</span>' : ""}</td>
+                <td>${idCell(f.id)}</td></tr>`).join(""),
+          );
+        } else if (state.tab === "turns") {
+          const d = await getJSON(`/api/admin/turns?userId=${u}&q=${encodeURIComponent(state.q)}&surface=${encodeURIComponent(state.surface)}&limit=${state.limit}&offset=${state.offset}`);
+          pager(d.total);
+          const sel = el("surface");
+          if (sel.dataset.for !== state.userId) {
+            sel.dataset.for = state.userId;
+            sel.innerHTML = `<option value="">all surfaces</option>` + (d.surfaces || []).map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("");
+            sel.value = state.surface;
+          }
+          el("table").innerHTML = table(
+            ["emb", "surface", "role", "conversation", "seq", "created", "content", "id"],
+            d.rows.map((t) => `<tr>
+                <td>${emb(t.embedded)}</td>
+                <td><span class="pill">${esc(t.surface)}</span></td>
+                <td>${esc(t.role)}</td>
+                <td>${esc(t.conversation_title || "—")}</td>
+                <td class="mono">${t.seq ?? ""}</td>
+                <td class="mono">${date(t.created_at)}</td>
+                <td class="content">${esc(t.content)}</td>
+                <td>${idCell(t.id)}</td></tr>`).join(""),
+          );
+        } else {
+          const d = await getJSON(`/api/admin/conversations?userId=${u}`);
+          pager(d.conversations.length);
+          el("prev").disabled = el("next").disabled = true;
+          el("table").innerHTML = table(
+            ["title", "source", "turns", "started", "created", "id"],
+            d.conversations.map((c) => `<tr>
+                <td>${esc(c.title || "—")}</td>
+                <td><span class="pill">${esc(c.source)}</span></td>
+                <td class="mono">${c.turns}</td>
+                <td class="mono">${date(c.started_at)}</td>
+                <td class="mono">${date(c.created_at)}</td>
+                <td>${idCell(c.id)}</td></tr>`).join(""),
+          );
+        }
+      }
+
+      el("user").addEventListener("change", (e) => { state.userId = e.target.value; state.offset = 0; el("surface").dataset.for = ""; render(); });
+      document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => setTab(t.dataset.tab)));
+      let debounce;
+      el("q").addEventListener("input", (e) => { clearTimeout(debounce); debounce = setTimeout(() => { state.q = e.target.value; state.offset = 0; render(); }, 250); });
+      el("surface").addEventListener("change", (e) => { state.surface = e.target.value; state.offset = 0; render(); });
+      el("prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); render(); });
+      el("next").addEventListener("click", () => { state.offset += state.limit; render(); });
+
+      init();
+    </script>
+  </body>
+</html>

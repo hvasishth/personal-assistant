@@ -13,7 +13,8 @@ import { createPool, type Pool } from "./db";
 import { createEmbeddingProvider } from "./embeddings";
 import type { EmbeddingProvider } from "./embeddings/types";
 import { makeAuthRouter } from "./auth/routes";
-import { makeRequireAuth } from "./auth/middleware";
+import { makeRequireAuth, makeRequireAdmin } from "./auth/middleware";
+import { makeAdminRouter, adminPageHandler } from "./routes/admin";
 import { log } from "./logger";
 
 // Build the Express application.
@@ -52,6 +53,15 @@ export function createApp(
 
   // Conversation list + history for the sidebar (Step 4), also behind auth.
   app.use("/api/conversations", requireAuth, makeConversationsRouter(pool));
+
+  // Admin inspector (/admin + /api/admin). The data endpoints require an ADMIN
+  // session: requireAdmin returns 401 when not signed in, 403 when signed in as
+  // a non-admin. The page itself is only a shell (a login form + tables, no data
+  // baked in), so it is served without auth. Mint an admin with
+  // `npm run admin -- create`; a normal signup is never an admin.
+  const requireAdmin = makeRequireAdmin(pool);
+  app.get("/admin", adminPageHandler);
+  app.use("/api/admin", requireAdmin, makeAdminRouter(pool));
 
   // Anything unmatched falls through to here -> 404.
   app.use((_req: Request, res: Response) => {

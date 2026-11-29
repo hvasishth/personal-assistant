@@ -16,6 +16,7 @@ export interface UserRow {
 export interface SessionUser {
   user_id: string;
   email: string;
+  is_admin: boolean;
 }
 
 function firstRow<T>(rows: T[], context: string): T {
@@ -67,13 +68,54 @@ export async function findSessionUser(
   token: string,
 ): Promise<SessionUser | undefined> {
   const { rows } = await pool.query<SessionUser>(
-    `SELECT s.user_id, u.email
+    `SELECT s.user_id, u.email, u.is_admin
        FROM sessions s
        JOIN users u ON u.id = s.user_id
       WHERE s.token = $1 AND s.expires_at > now()`,
     [token],
   );
   return rows[0];
+}
+
+// Create an admin user, or promote + reset the password of an existing one.
+// Used by the admin CLI to bootstrap access to the inspector. Upsert on email,
+// so re-running it is a safe password reset that also (re)sets is_admin.
+export async function upsertAdminUser(
+  pool: Pool,
+  email: string,
+  passwordHash: string,
+): Promise<{ id: string; email: string }> {
+  const { rows } = await pool.query<{ id: string; email: string }>(
+    `INSERT INTO users (email, password_hash, is_admin)
+     VALUES ($1, $2, true)
+     ON CONFLICT (email) DO UPDATE
+       SET password_hash = EXCLUDED.password_hash, is_admin = true
+     RETURNING id, email`,
+    [email, passwordHash],
+  );
+  return firstRow(rows, "upsertAdminUser");
+}
+
+// Flip an existing user's admin flag without touching their password. Returns
+// false if no user has that email.
+export async function setUserAdmin(
+  pool: Pool,
+  email: string,
+  isAdmin: boolean,
+): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    `UPDATE users SET is_admin = $2 WHERE email = $1`,
+    [email, isAdmin],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+// Emails of all current admins (for the CLI `list`).
+export async function listAdmins(pool: Pool): Promise<string[]> {
+  const { rows } = await pool.query<{ email: string }>(
+    `SELECT email FROM users WHERE is_admin = true ORDER BY email`,
+  );
+  return rows.map((r) => r.email);
 }
 
 export async function deleteSession(pool: Pool, token: string): Promise<void> {
