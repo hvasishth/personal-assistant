@@ -66,7 +66,7 @@ export async function searchMemory(
 
   const hits: MemoryHit[] = [];
 
-  if (source !== "facts") {
+  if (source === 'any' || source === 'turns') {
     const turns = await retrieveTurns(
       { pool: deps.pool },
       { userId: args.userId, parsed, questionEmbedding, mode: "hybrid", topK: PER_SOURCE },
@@ -76,7 +76,7 @@ export async function searchMemory(
     }
   }
 
-  if (source !== "turns") {
+  if (source === 'any' || source === 'facts') {
     const [vec, lex] = await Promise.all([
       questionEmbedding ? searchSimilarFacts(deps.pool, args.userId, questionEmbedding, PER_SOURCE) : Promise.resolve([]),
       searchFactsByText(deps.pool, args.userId, args.query, PER_SOURCE),

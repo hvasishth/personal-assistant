@@ -26,7 +26,14 @@ export interface ChatRequest {
   conversationId: string;
   message: { id: string; content: string };
   assistantMessageId: string;
+  // "agent" runs the tool-calling loop; omit / "chat" is the default always-RAG path.
+  mode?: "chat" | "agent";
 }
+
+// A step the agent takes, surfaced live so the UI can show the model working.
+export type ChatStep =
+  | { kind: "call"; step: number; name: string; input: unknown }
+  | { kind: "result"; step: number; isError?: boolean; preview: string };
 
 // A conversation as shown in the sidebar.
 export interface Conversation {
@@ -118,6 +125,7 @@ export async function getConversation(id: string): Promise<Conversation | null> 
 export async function streamChat(
   request: ChatRequest,
   onToken: (text: string) => void,
+  onStep?: (step: ChatStep) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   const res = await fetch("/api/chat", {
@@ -156,6 +164,10 @@ export async function streamChat(
       if (event === "token") {
         // Guard on a string so stray empty tokens never append "undefined".
         if (typeof payload.text === "string") onToken(payload.text);
+      } else if (event === "tool_call") {
+        onStep?.({ kind: "call", step: payload.step, name: payload.name, input: payload.input });
+      } else if (event === "tool_result") {
+        onStep?.({ kind: "result", step: payload.step, isError: payload.isError, preview: payload.preview });
       } else if (event === "error") {
         throw new Error(payload.message ?? "stream error");
       }

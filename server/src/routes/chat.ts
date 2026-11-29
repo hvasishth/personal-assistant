@@ -14,9 +14,20 @@ import {
 } from "../db/messages";
 import { autoTitleConversation } from "../conversations/title";
 import { extractAndStoreFacts } from "../memory/extract";
-import { buildPromptMessages } from "../memory/retrieval";
+import { buildPromptMessages, toChatMessages } from "../memory/retrieval";
+import { runAgent } from "../agent/loop";
 import { setTurnEmbedding } from "../db/messages";
 import { log } from "../logger";
+
+// System prompt for agent mode — tells the model it has search_memory and to
+// use it iteratively before answering.
+const AGENT_SYSTEM =
+  "You are a helpful personal assistant. You have a search_memory tool over the " +
+  "user's durable facts and their conversation/notes history. Use it whenever " +
+  "answering needs information about the user or what was said or decided: " +
+  "search, read the results, and search again with a refined query or time " +
+  "window if needed. Prefer the retrieved material and cite the ids you rely " +
+  "on. If nothing relevant turns up, say so plainly.";
 
 // Embed a stored chat turn into the recall corpus, in the background. Live chat
 // writes a message with no embedding, so the recall pipeline's vector arm can't
@@ -55,6 +66,7 @@ interface ChatRequestBody {
   conversationId?: unknown;
   message?: { id?: unknown; content?: unknown };
   assistantMessageId?: unknown;
+  mode?: unknown; // "agent" selects the tool-calling loop; default is always-RAG chat
 }
 
 export function makeChatRoute(
@@ -74,6 +86,7 @@ export function makeChatRoute(
       typeof body.assistantMessageId === "string"
         ? body.assistantMessageId
         : undefined;
+    const mode = body.mode === "agent" ? "agent" : "chat";
     const userId = req.userId;
 
     if (!conversationId || !userMessageId || !content || !assistantMessageId) {
@@ -150,32 +163,60 @@ export function makeChatRoute(
     const abortController = new AbortController();
     res.on("close", () => abortController.abort());
 
-    // Retrieval + prompt assembly (Step 5) — buildPromptMessages is YOUR piece.
-    // Today it returns the history verbatim; it's where retrieval plugs in.
+    // Retrieval + generation. Two modes:
+    //   - "chat" (default): one retrieval-grounded completion (always-RAG).
+    //   - "agent": the model drives search_memory tool calls in a loop.
     const history = await loadHistory(pool, conversationId);
-    const promptMessages = await buildPromptMessages(
-      { pool, embeddingProvider, llmProvider },
-      { userId, conversationId, history, userMessage: content, currentMessageId: userMessageId },
-    );
-
-    log.debug("chat request:", promptMessages.length, "message(s) in context");
 
     let replyText = "";
     let completed = false;
     try {
-      for await (const ev of llmProvider.streamChat(promptMessages, {
-        signal: abortController.signal,
-      })) {
-        if (ev.type === "text") {
-          replyText += ev.text;
-          sendEvent("token", { text: ev.text });
-        } else if (ev.type === "done") {
-          completed = true;
-          sendEvent("done", { usage: ev.usage ?? null });
-        } else if (ev.type === "error") {
-          sendEvent("error", { message: ev.message });
+      if (mode === "agent") {
+        // Agentic path. runAgent (agent/loop.ts) owns the loop; we forward its
+        // text as `token` events and its tool activity as `tool_call` /
+        // `tool_result` events. History excludes the just-inserted current turn
+        // — runAgent appends userMessage itself. (Abort isn't threaded through
+        // runAgent yet, so a disconnect won't cancel an in-flight agent run.)
+        const prior = toChatMessages(history.filter((m) => m.id !== userMessageId));
+        const outcome = await runAgent(
+          { pool, llmProvider, embeddingProvider },
+          { userId, system: AGENT_SYSTEM, history: prior, userMessage: content },
+          {
+            onText: (t) => {
+              replyText += t;
+              sendEvent("token", { text: t });
+            },
+            onToolCall: (c) => sendEvent("tool_call", c),
+            onToolResult: (r) =>
+              sendEvent("tool_result", {
+                step: r.step,
+                isError: r.isError,
+                preview: r.content.slice(0, 500),
+              }),
+          },
+        );
+        completed = true;
+        sendEvent("done", { usage: null, steps: outcome.steps });
+      } else {
+        // buildPromptMessages is YOUR piece — retrieval plugs in there.
+        const promptMessages = await buildPromptMessages(
+          { pool, embeddingProvider, llmProvider },
+          { userId, conversationId, history, userMessage: content, currentMessageId: userMessageId },
+        );
+        log.debug("chat request:", promptMessages.length, "message(s) in context");
+        for await (const ev of llmProvider.streamChat(promptMessages, {
+          signal: abortController.signal,
+        })) {
+          if (ev.type === "text") {
+            replyText += ev.text;
+            sendEvent("token", { text: ev.text });
+          } else if (ev.type === "done") {
+            completed = true;
+            sendEvent("done", { usage: ev.usage ?? null });
+          } else if (ev.type === "error") {
+            sendEvent("error", { message: ev.message });
+          }
         }
-        // (tool_use events don't occur here — this path passes no tools.)
       }
     } catch (err) {
       // A thrown error (e.g. the parser stub, or an aborted fetch) lands here.

@@ -91,7 +91,7 @@ export async function runAgent(
     }
 
     // Feed the results back as a user turn, then loop — the model reads them
-    // and either answers or calls more tools.
+    // and either answers or calls more tools
     messages.push({ role: "user", content: resultBlocks });
   }
 

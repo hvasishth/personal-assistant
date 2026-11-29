@@ -1,5 +1,22 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { streamChat, loadConversation, type ChatMessage } from "../api";
+import { streamChat, loadConversation, type ChatMessage, type ChatStep } from "../api";
+
+// A chat message plus any agent steps that produced it (agent mode only).
+type UIMessage = ChatMessage & { steps?: ChatStep[] };
+
+// Compact one-line renderings for the step chips.
+function stepInput(input: unknown): string {
+  try {
+    const s = JSON.stringify(input);
+    return s.length > 80 ? s.slice(0, 80) + "…" : s;
+  } catch {
+    return "";
+  }
+}
+function firstLine(s: string): string {
+  const line = s.split("\n").find((l) => l.trim()) ?? s;
+  return line.length > 140 ? line.slice(0, 140) + "…" : line;
+}
 
 // The chat screen for ONE conversation. `conversationId` is owned by App (so the
 // sidebar can switch conversations); App remounts this component via key when it
@@ -13,10 +30,11 @@ export function Chat({
   conversationId: string;
   onTurnComplete?: () => void;
 }) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<UIMessage[]>([]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [mode, setMode] = useState<"chat" | "agent">("chat");
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // Load this conversation's history on mount. Returns [] for a brand-new
@@ -60,7 +78,7 @@ export function Chat({
 
     try {
       await streamChat(
-        { conversationId, message: { id: userMessageId, content }, assistantMessageId },
+        { conversationId, message: { id: userMessageId, content }, assistantMessageId, mode },
         (text) => {
           // Find this request's bubble by id wherever it is in the list, so the
           // append stays correct even if other turns arrive meanwhile.
@@ -68,6 +86,16 @@ export function Chat({
             current.map((m) =>
               m.id === assistantMessageId
                 ? { ...m, content: m.content + text }
+                : m,
+            ),
+          );
+        },
+        (step) => {
+          // Agent mode: append each tool step to this assistant bubble.
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === assistantMessageId
+                ? { ...m, steps: [...(m.steps ?? []), step] }
                 : m,
             ),
           );
@@ -90,6 +118,22 @@ export function Chat({
         )}
         {messages.map((m) => (
           <div key={m.id} className={`msg ${m.role}`}>
+            {m.steps && m.steps.length > 0 && (
+              <div className="steps">
+                {m.steps.map((s, i) =>
+                  s.kind === "call" ? (
+                    <div key={i} className="step call">
+                      🔎 <strong>{s.name}</strong>
+                      <code>{stepInput(s.input)}</code>
+                    </div>
+                  ) : (
+                    <div key={i} className={`step result${s.isError ? " err" : ""}`}>
+                      ↳ {firstLine(s.preview)}
+                    </div>
+                  ),
+                )}
+              </div>
+            )}
             <div className="bubble">
               {m.content ||
                 (m.role === "assistant" && streaming ? "…" : "")}
@@ -98,6 +142,24 @@ export function Chat({
         ))}
       </div>
       {error && <p className="error composer-error">{error}</p>}
+      <div className="modeToggle">
+        {(["chat", "agent"] as const).map((mo) => (
+          <button
+            key={mo}
+            type="button"
+            className={mode === mo ? "active" : ""}
+            onClick={() => setMode(mo)}
+            disabled={streaming}
+          >
+            {mo === "chat" ? "Chat" : "Agent"}
+          </button>
+        ))}
+        <span className="modeHint">
+          {mode === "agent"
+            ? "model calls search_memory in a loop"
+            : "always-retrieve grounding"}
+        </span>
+      </div>
       <form className="composer" onSubmit={send}>
         <input
           value={input}
