@@ -68,7 +68,7 @@ export function createFakeProvider(): LLMProvider {
       const queries = subQueries(originalQuestion(messages));
       if (done < queries.length) {
         const query = queries[done] ?? queries[0]!;
-        yield { type: "tool_use", id: `fake-call-${done + 1}`, name: "search_memory", input: { query, source: "any" } };
+        yield { type: "tool_use", id: `fake-call-${done + 1}`, name: "search_turns", input: { query } };
         yield { type: "done", stopReason: "tool_use" };
         return;
       }

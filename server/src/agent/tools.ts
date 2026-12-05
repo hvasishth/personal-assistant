@@ -1,54 +1,70 @@
 // The tool registry: the schemas the model sees, and the dispatcher that runs a
-// tool call and returns text for the tool_result. One tool for now —
-// search_memory — with structured filters (the model fills query + time window
-// + source). Add a tool = add a schema here + a case in executeTool.
+// tool call and returns text for the tool_result.
+//
+// Two tools, split by source — this teaches the model tool SELECTION (a profile
+// question vs a time-scoped history question are different), and lets each tool
+// document its own behaviour. Note: the tools API has no OUTPUT schema, so the
+// return format is documented the only two ways available — in the tool
+// `description` below, and by keeping the payload (renderHits) self-describing.
 
 import type { ToolSchema } from "../llm/types";
-import { searchMemory, type MemorySource, type MemoryHit, type SearchDeps } from "./search";
+import { searchMemory, type MemoryHit, type SearchDeps } from "./search";
 
-export const SEARCH_MEMORY_TOOL: ToolSchema = {
-  name: "search_memory",
+// Shared tail describing the return format (same payload shape for both tools).
+const RETURN_DOC =
+  "Returns up to 8 matches, each on its own line as `[id · date · source] text` " +
+  "— `source` is `fact` or `turn/<speaker>`, and the id is an 8-char prefix. " +
+  "Returns the exact string `No matches.` when nothing relevant is found. Cite " +
+  "the ids you rely on in your answer.";
+
+export const SEARCH_FACTS_TOOL: ToolSchema = {
+  name: "search_facts",
   description:
-    "Search the user's memory — their durable facts (profile) and their " +
-    "conversation/notes history (turns) — for anything relevant to the " +
-    "question. Call it whenever you need information about the user or what was " +
-    "said or decided, and call it again with a refined query if the first " +
-    "results aren't enough. Each hit includes an id, date, and source.",
+    "Search the user's durable profile — stable facts about them (preferences, " +
+    "relationships, ongoing projects, settled decisions). Use this for 'what do " +
+    "you know about me' questions and for the user's current state. Facts are " +
+    "NOT time-filtered; for what was said or decided at a point in time, use " +
+    "search_turns instead. " +
+    RETURN_DOC,
   input_schema: {
     type: "object",
     properties: {
       query: { type: "string", description: "What to look for, in natural language." },
-      time_start: { type: "string", description: "Only items on/after this date (YYYY-MM-DD). Optional — use for 'last week', 'in September', etc." },
-      time_end: { type: "string", description: "Only items before this date (YYYY-MM-DD, exclusive). Optional." },
-      source: {
-        type: "string",
-        enum: ["facts", "turns", "any"],
-        description: "Which store to search: 'facts' = durable profile, 'turns' = conversation/notes history, 'any' = both (default).",
-      },
     },
     required: ["query"],
   },
 };
 
-export const TOOLS: ToolSchema[] = [SEARCH_MEMORY_TOOL];
+export const SEARCH_TURNS_TOOL: ToolSchema = {
+  name: "search_turns",
+  description:
+    "Search the user's conversation and notes history — verbatim turns (chat " +
+    "messages, meeting notes) with real timestamps. Use this for 'what did we " +
+    "say / decide', time-scoped questions ('last week', 'in September'), and " +
+    "anything needing exact wording or when it happened. Supports an optional " +
+    "date window; search again with a refined query or a narrower window if the " +
+    "first results aren't enough. " +
+    RETURN_DOC,
+  input_schema: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "What to look for, in natural language." },
+      time_start: { type: "string", description: "Only turns on/after this date (YYYY-MM-DD). Optional — use for 'last week', 'in September', etc." },
+      time_end: { type: "string", description: "Only turns before this date (YYYY-MM-DD, exclusive). Optional." },
+    },
+    required: ["query"],
+  },
+};
+
+export const TOOLS: ToolSchema[] = [SEARCH_FACTS_TOOL, SEARCH_TURNS_TOOL];
 
 export interface ToolResult {
   content: string; // goes into the tool_result block the model reads next
   isError?: boolean;
 }
 
-function asSearchArgs(userId: string, input: unknown): { userId: string; query: string; timeStart: string | null; timeEnd: string | null; source: MemorySource } | null {
-  if (typeof input !== "object" || input === null) return null;
-  const o = input as Record<string, unknown>;
-  if (typeof o.query !== "string" || o.query.trim().length === 0) return null;
-  const source: MemorySource = o.source === "facts" || o.source === "turns" || o.source === "any" ? o.source : "any";
-  return {
-    userId,
-    query: o.query,
-    timeStart: typeof o.time_start === "string" ? o.time_start : null,
-    timeEnd: typeof o.time_end === "string" ? o.time_end : null,
-    source,
-  };
+function str(x: unknown): string | undefined {
+  return typeof x === "string" && x.length > 0 ? x : undefined;
 }
 
 function renderHits(hits: MemoryHit[]): string {
@@ -66,15 +82,23 @@ export async function executeTool(
   name: string,
   input: unknown,
 ): Promise<ToolResult> {
-  if (name !== "search_memory") {
+  if (name !== "search_facts" && name !== "search_turns") {
     return { content: `unknown tool: ${name}`, isError: true };
   }
-  const args = asSearchArgs(userId, input);
-  if (!args) {
+  const o = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
+  const query = str(o.query);
+  if (!query) {
     return { content: "invalid arguments: `query` (string) is required", isError: true };
   }
   try {
-    const hits = await searchMemory(deps, args);
+    const hits = await searchMemory(deps, {
+      userId,
+      query,
+      source: name === "search_facts" ? "facts" : "turns",
+      // Time window applies to turns only; facts are not time-gated.
+      timeStart: name === "search_turns" ? str(o.time_start) ?? null : null,
+      timeEnd: name === "search_turns" ? str(o.time_end) ?? null : null,
+    });
     return { content: renderHits(hits) };
   } catch (err) {
     return { content: `search failed: ${err instanceof Error ? err.message : String(err)}`, isError: true };

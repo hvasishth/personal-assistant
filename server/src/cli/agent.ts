@@ -16,12 +16,13 @@ import { getOrCreateCliUser } from "../db/users";
 import { runAgent } from "../agent/loop";
 
 const SYSTEM =
-  "You are a helpful personal assistant. You have a search_memory tool over the " +
-  "user's durable facts and their conversation/notes history. Use it whenever " +
-  "answering needs information about the user or what was said or decided: " +
-  "search, read the results, and search again with a refined query (or a time " +
-  "window) if the first results aren't enough. Prefer the retrieved material " +
-  "and cite the ids you rely on. If nothing relevant turns up, say so plainly.";
+  "You are a helpful personal assistant. You have tools for searching the " +
+  "user's memory — their durable profile facts and their conversation/notes " +
+  "history. Whenever answering needs information about the user or what was " +
+  "said or decided, use the appropriate tool: search, read the results, and " +
+  "search again with a refined query or a narrower time window if needed. " +
+  "Prefer the retrieved material over assumptions, cite the ids you rely on, " +
+  "and if nothing relevant turns up, say so plainly.";
 
 function indent(text: string, pad: string, maxLines: number): string {
   const lines = text.split("\n").filter((l) => l.trim());

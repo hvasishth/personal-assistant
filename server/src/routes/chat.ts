@@ -19,15 +19,19 @@ import { runAgent } from "../agent/loop";
 import { setTurnEmbedding } from "../db/messages";
 import { log } from "../logger";
 
-// System prompt for agent mode — tells the model it has search_memory and to
-// use it iteratively before answering.
+// System prompt for agent mode. It describes the CAPABILITY and the policy, not
+// a list of tool names — the tools themselves (names, descriptions, schemas) are
+// passed to the model via the `tools` parameter, which is the source of truth.
+// Keeping this tool-agnostic means it stays correct as tools are added, split,
+// or supplied dynamically (e.g. connected MCP servers) without rewriting it.
 const AGENT_SYSTEM =
-  "You are a helpful personal assistant. You have a search_memory tool over the " +
-  "user's durable facts and their conversation/notes history. Use it whenever " +
-  "answering needs information about the user or what was said or decided: " +
-  "search, read the results, and search again with a refined query or time " +
-  "window if needed. Prefer the retrieved material and cite the ids you rely " +
-  "on. If nothing relevant turns up, say so plainly.";
+  "You are a helpful personal assistant. You have tools for searching the " +
+  "user's memory — their durable profile facts and their conversation/notes " +
+  "history. Whenever answering needs information about the user or what was " +
+  "said or decided, use the appropriate tool: search, read the results, and " +
+  "search again with a refined query or a narrower time window if needed. " +
+  "Prefer the retrieved material over assumptions, cite the ids you rely on, " +
+  "and if nothing relevant turns up, say so plainly.";
 
 // Embed a stored chat turn into the recall corpus, in the background. Live chat
 // writes a message with no embedding, so the recall pipeline's vector arm can't
