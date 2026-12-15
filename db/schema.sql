@@ -193,3 +193,48 @@ ALTER TABLE facts ADD COLUMN IF NOT EXISTS superseded_by BIGINT REFERENCES facts
 ALTER TABLE facts ADD COLUMN IF NOT EXISTS embedding_model TEXT;
 -- Live facts (the ones retrieval reads) — a partial index on the common filter.
 CREATE INDEX IF NOT EXISTS facts_live_user_idx ON facts (user_id) WHERE superseded_by IS NULL;
+
+-- ===========================================================================
+-- Agent runs paused on a CLIENT-side tool call (e.g. ask_user). When the model
+-- calls a tool that only the browser can run, the server persists the loop's
+-- state here, ends the HTTP response, and holds NOTHING in memory. The browser
+-- runs the tool and POSTs the result; any server instance loads this row and
+-- resumes the loop. One row per paused assistant turn (id = assistant message
+-- id); deleted when the turn completes.
+-- ===========================================================================
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id              UUID        PRIMARY KEY,   -- the assistant message id
+  conversation_id UUID        NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  user_id         BIGINT      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  -- Serialized loop state: messages so far, step number, tool_use order, and
+  -- results of the server-side tools that already ran this step.
+  state           JSONB       NOT NULL,
+  -- The client tool calls we're waiting on: [{id, name, input}].
+  pending         JSONB       NOT NULL,
+  -- Assistant text already streamed to the browser before the pause.
+  reply_text      TEXT        NOT NULL DEFAULT '',
+  -- 'awaiting_client'  = parked, waiting for the browser's answer
+  -- 'applying'         = someone holds a LEASE (lease_expires_at) and is running
+  --                      the loop with the stored answer
+  -- 'results_received' = answer stored, lease released after a failure; retry
+  -- 'failed'           = gave up after MAX attempts
+  status          TEXT        NOT NULL DEFAULT 'awaiting_client'
+                  CHECK (status IN ('awaiting_client', 'applying', 'results_received', 'failed')),
+  -- The browser's answer, stored durably BEFORE the loop runs, so a crash
+  -- mid-apply loses nothing: the recovery worker re-applies it.
+  client_results  JSONB,
+  lease_expires_at TIMESTAMPTZ,
+  attempts        INT         NOT NULL DEFAULT 0,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS agent_runs_user_idx ON agent_runs (user_id);
+
+-- Existing databases: bring an earlier agent_runs up to the lease design above
+-- (the CREATE TABLE above only applies on a fresh DB).
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS client_results JSONB;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE agent_runs DROP CONSTRAINT IF EXISTS agent_runs_status_check;
+ALTER TABLE agent_runs ADD CONSTRAINT agent_runs_status_check
+  CHECK (status IN ('awaiting_client', 'applying', 'results_received', 'failed'));

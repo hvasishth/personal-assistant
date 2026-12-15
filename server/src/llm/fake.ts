@@ -63,6 +63,30 @@ export function createFakeProvider(): LLMProvider {
         return;
       }
 
+      // Offline demo of a client-side tool: a question containing "ask me" makes
+      // the fake agent call ask_user once, then answer using what the user said.
+      const askTool = opts.tools!.some((t) => t.name === "ask_user");
+      const asked = messages.some(
+        (m) => typeof m.content !== "string" && m.content.some((b) => b.type === "tool_use" && b.name === "ask_user"),
+      );
+      if (askTool && /\bask me\b/i.test(originalQuestion(messages))) {
+        if (!asked) {
+          yield {
+            type: "tool_use",
+            id: "fake-ask-1",
+            name: "ask_user",
+            input: { question: "Which would you like to focus on?", options: ["Work", "Personal"] },
+          };
+          yield { type: "done", stopReason: "tool_use" };
+          return;
+        }
+        const answer = toolResults(messages).pop() ?? "(no answer)";
+        const reply = `[fake answer] You told me: "${answer}".`;
+        for (const word of reply.split(" ")) yield { type: "text", text: word + " " };
+        yield { type: "done", stopReason: "end_turn", usage: { inputTokens: 0, outputTokens: 0 } };
+        return;
+      }
+
       // Agent mode: search until we've done one call per sub-query, then answer.
       const done = toolResults(messages).length;
       const queries = subQueries(originalQuestion(messages));

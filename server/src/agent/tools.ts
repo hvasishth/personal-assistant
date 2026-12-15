@@ -58,6 +58,42 @@ export const SEARCH_TURNS_TOOL: ToolSchema = {
 
 export const TOOLS: ToolSchema[] = [SEARCH_FACTS_TOOL, SEARCH_TURNS_TOOL];
 
+// ── Client-side tools ──────────────────────────────────────────────────────
+// These have a schema the model sees, but NO server `execute`: only the browser
+// can run them. When the model calls one, the agent loop pauses (persisting its
+// state) and asks the browser to do it; the browser's answer resumes the loop.
+// See agent/loop.ts and routes/chatToolResults.ts. Offered only to clients that
+// can handle them (the web chat) — the CLI doesn't pass them.
+export const ASK_USER_TOOL: ToolSchema = {
+  name: "ask_user",
+  description:
+    "Ask the user a clarifying question and wait for their answer. Use this " +
+    "only when you cannot proceed without information only the user has (for " +
+    "example, which of several matches they mean, or a preference that is not " +
+    "in their memory) — search their memory first, and never use this for " +
+    "something you could look up. Ask ONE specific question; if the answer is " +
+    "one of a few likely choices, list them in `options`. Returns the user's " +
+    "answer as plain text (they may type something other than an option).",
+  input_schema: {
+    type: "object",
+    properties: {
+      question: { type: "string", description: "The question to show the user." },
+      options: {
+        type: "array",
+        items: { type: "string" },
+        description: "Optional suggested answers, shown as buttons.",
+      },
+    },
+    required: ["question"],
+  },
+};
+
+export const CLIENT_TOOLS: ToolSchema[] = [ASK_USER_TOOL];
+
+export function isClientTool(name: string): boolean {
+  return CLIENT_TOOLS.some((t) => t.name === name);
+}
+
 export interface ToolResult {
   content: string; // goes into the tool_result block the model reads next
   isError?: boolean;

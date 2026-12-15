@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { streamChat, loadConversation, type ChatMessage, type ChatStep } from "../api";
+import {
+  streamChat,
+  submitToolResults,
+  loadConversation,
+  type ChatMessage,
+  type ChatStep,
+  type ClientToolCall,
+  type StreamHandlers,
+} from "../api";
+import { runClientTool } from "../clientTools";
 
 // A chat message plus any agent steps that produced it (agent mode only).
 type UIMessage = ChatMessage & { steps?: ChatStep[] };
@@ -35,6 +44,13 @@ export function Chat({
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "agent">("chat");
+  // A question the model asked via ask_user, waiting on the user's answer.
+  const [ask, setAsk] = useState<{
+    question: string;
+    options: string[];
+    resolve: (answer: string) => void;
+  } | null>(null);
+  const [askDraft, setAskDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // Load this conversation's history on mount. Returns [] for a brand-new
@@ -77,30 +93,50 @@ export function Chat({
     setStreaming(true);
 
     try {
+      // The handlers for every stream in this turn (the first, plus one per
+      // resume). Tokens route to THIS bubble by id, not by position.
+      let pendingCalls: ClientToolCall[] = [];
+      const handlers: StreamHandlers = {
+        onToken: (text) =>
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === assistantMessageId ? { ...m, content: m.content + text } : m,
+            ),
+          ),
+        // Agent mode: append each tool step to this assistant bubble.
+        onStep: (step) =>
+          setMessages((current) =>
+            current.map((m) =>
+              m.id === assistantMessageId ? { ...m, steps: [...(m.steps ?? []), step] } : m,
+            ),
+          ),
+        onClientToolCalls: (calls) => {
+          pendingCalls = calls;
+        },
+      };
+
       await streamChat(
         { conversationId, message: { id: userMessageId, content }, assistantMessageId, mode },
-        (text) => {
-          // Find this request's bubble by id wherever it is in the list, so the
-          // append stays correct even if other turns arrive meanwhile.
-          setMessages((current) =>
-            current.map((m) =>
-              m.id === assistantMessageId
-                ? { ...m, content: m.content + text }
-                : m,
-            ),
-          );
-        },
-        (step) => {
-          // Agent mode: append each tool step to this assistant bubble.
-          setMessages((current) =>
-            current.map((m) =>
-              m.id === assistantMessageId
-                ? { ...m, steps: [...(m.steps ?? []), step] }
-                : m,
-            ),
-          );
-        },
+        handlers,
       );
+
+      // The model may ask the BROWSER to run tools (e.g. ask_user). The stream
+      // ends when it pauses; we run the calls, send results, and keep going
+      // until a stream finishes without asking for anything more.
+      while (pendingCalls.length > 0) {
+        const calls = pendingCalls;
+        pendingCalls = [];
+        const results = [];
+        for (const call of calls) {
+          results.push(
+            await runClientTool(call, {
+              ask: (question, options) =>
+                new Promise<string>((resolve) => setAsk({ question, options, resolve })),
+            }),
+          );
+        }
+        await submitToolResults(assistantMessageId, results, handlers);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "chat failed");
     } finally {
@@ -141,6 +177,49 @@ export function Chat({
           </div>
         ))}
       </div>
+      {ask && (
+        <form
+          className="askCard"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const answer = askDraft.trim();
+            if (!answer) return;
+            ask.resolve(answer);
+            setAsk(null);
+            setAskDraft("");
+          }}
+        >
+          <p className="askQuestion">❓ {ask.question}</p>
+          {ask.options.length > 0 && (
+            <div className="askOptions">
+              {ask.options.map((o) => (
+                <button
+                  key={o}
+                  type="button"
+                  onClick={() => {
+                    ask.resolve(o);
+                    setAsk(null);
+                    setAskDraft("");
+                  }}
+                >
+                  {o}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="askInput">
+            <input
+              value={askDraft}
+              onChange={(e) => setAskDraft(e.target.value)}
+              placeholder="Type your answer…"
+              autoFocus
+            />
+            <button type="submit" disabled={!askDraft.trim()}>
+              Answer
+            </button>
+          </div>
+        </form>
+      )}
       {error && <p className="error composer-error">{error}</p>}
       <div className="modeToggle">
         {(["chat", "agent"] as const).map((mo) => (
@@ -156,7 +235,7 @@ export function Chat({
         ))}
         <span className="modeHint">
           {mode === "agent"
-            ? "model calls search_memory in a loop"
+            ? "model calls search tools in a loop, and can ask you questions"
             : "always-retrieve grounding"}
         </span>
       </div>

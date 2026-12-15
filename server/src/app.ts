@@ -8,6 +8,7 @@ import type { Config } from "./config";
 import type { LLMProvider } from "./llm/types";
 import { createLlmProvider } from "./llm";
 import { makeChatRoute } from "./routes/chat";
+import { makeChatToolResultsRoute } from "./routes/chatToolResults";
 import { makeConversationsRouter } from "./routes/conversations";
 import { createPool, type Pool } from "./db";
 import { createEmbeddingProvider } from "./embeddings";
@@ -50,6 +51,12 @@ export function createApp(
   // so the handler only runs when authed (and req.userId is set).
   const requireAuth = makeRequireAuth(pool);
   app.post("/api/chat", requireAuth, makeChatRoute(llmProvider, pool, embeddingProvider));
+  // Browser-side tool results: resumes an agent turn that paused on a client tool.
+  app.post(
+    "/api/chat/tool-results",
+    requireAuth,
+    makeChatToolResultsRoute(llmProvider, pool, embeddingProvider),
+  );
 
   // Conversation list + history for the sidebar (Step 4), also behind auth.
   app.use("/api/conversations", requireAuth, makeConversationsRouter(pool));

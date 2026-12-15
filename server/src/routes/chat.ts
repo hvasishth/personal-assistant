@@ -16,6 +16,12 @@ import { autoTitleConversation } from "../conversations/title";
 import { extractAndStoreFacts } from "../memory/extract";
 import { buildPromptMessages, toChatMessages } from "../memory/retrieval";
 import { runAgent } from "../agent/loop";
+import {
+  agentEventCallbacks,
+  settleAgentOutcome,
+  embedTurnIntoCorpus,
+  persistAssistantReply,
+} from "../agent/turn";
 import { setTurnEmbedding } from "../db/messages";
 import { log } from "../logger";
 
@@ -31,26 +37,8 @@ const AGENT_SYSTEM =
   "said or decided, use the appropriate tool: search, read the results, and " +
   "search again with a refined query or a narrower time window if needed. " +
   "Prefer the retrieved material over assumptions, cite the ids you rely on, " +
-  "and if nothing relevant turns up, say so plainly.";
-
-// Embed a stored chat turn into the recall corpus, in the background. Live chat
-// writes a message with no embedding, so the recall pipeline's vector arm can't
-// see it until it's embedded here (lexical + time search works regardless). The
-// message row already exists; we only fill its embedding. Fire-and-forget — it
-// owns its errors and must never delay or break the chat response.
-async function embedTurnIntoCorpus(
-  pool: Pool,
-  embeddingProvider: EmbeddingProvider,
-  messageId: string,
-  content: string,
-): Promise<void> {
-  try {
-    const [vec] = await embeddingProvider.embed([content]);
-    if (vec) await setTurnEmbedding(pool, messageId, vec, embeddingProvider.name);
-  } catch (err) {
-    log.warn("[recall] turn embed failed:", err);
-  }
-}
+  "and if nothing relevant turns up, say so plainly. If you truly need " +
+  "something only the user can tell you, ask them with the ask_user tool.";
 
 // POST /api/chat
 //   body: { conversationId: string,
@@ -184,23 +172,17 @@ export function makeChatRoute(
         const prior = toChatMessages(history.filter((m) => m.id !== userMessageId));
         const outcome = await runAgent(
           { pool, llmProvider, embeddingProvider },
-          { userId, system: AGENT_SYSTEM, history: prior, userMessage: content },
-          {
-            onText: (t) => {
-              replyText += t;
-              sendEvent("token", { text: t });
-            },
-            onToolCall: (c) => sendEvent("tool_call", c),
-            onToolResult: (r) =>
-              sendEvent("tool_result", {
-                step: r.step,
-                isError: r.isError,
-                preview: r.content.slice(0, 500),
-              }),
-          },
+          { userId, system: AGENT_SYSTEM, history: prior, userMessage: content, clientTools: true },
+          agentEventCallbacks(sendEvent, (t) => (replyText += t)),
         );
-        completed = true;
-        sendEvent("done", { usage: null, steps: outcome.steps });
+        // Paused on a browser-side tool -> state is parked in the DB and the
+        // browser is told what to run; complete -> the turn is done.
+        ({ completed } = await settleAgentOutcome(
+          pool,
+          outcome,
+          { assistantMessageId, conversationId, userId, replyText },
+          sendEvent,
+        ));
       } else {
         // buildPromptMessages is YOUR piece — retrieval plugs in there.
         const promptMessages = await buildPromptMessages(
@@ -241,18 +223,14 @@ export function makeChatRoute(
       // means the failure was before any text — the user turn is already stored.
       if (replyText) {
         try {
-          await upsertAssistantMessage(pool, {
+          // (Also embeds a completed reply into the recall corpus, in the
+          // background, so later recall can surface what the assistant said.)
+          await persistAssistantReply(pool, embeddingProvider, {
             id: assistantMessageId,
             conversationId,
             content: replyText,
-            status: completed ? "complete" : "incomplete",
+            completed,
           });
-          await touchConversation(pool, conversationId);
-          // Embed the assistant turn into the recall corpus too (background), so
-          // later recall can surface what the assistant said, not just the user.
-          if (completed) {
-            void embedTurnIntoCorpus(pool, embeddingProvider, assistantMessageId, replyText);
-          }
         } catch (err) {
           log.error("failed to persist assistant message:", err);
         }

@@ -315,3 +315,29 @@ button.link {
 .step.result.err {
   color: var(--error);
 }
+
+/* ask_user: a question the model put to the user mid-turn. */
+.askCard {
+  margin: 0 1rem 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid #c7d2fe;
+  background: #eef2ff;
+  border-radius: 8px;
+}
+.askQuestion {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+.askOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+.askInput {
+  display: flex;
+  gap: 0.4rem;
+}
+.askInput input {
+  flex: 1;
+}
