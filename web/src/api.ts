@@ -26,7 +26,14 @@ export interface ChatRequest {
   conversationId: string;
   message: { id: string; content: string };
   assistantMessageId: string;
+  // "agent" runs the tool-calling loop; omit / "chat" is the default always-RAG path.
+  mode?: "chat" | "agent";
 }
+
+// A step the agent takes, surfaced live so the UI can show the model working.
+export type ChatStep =
+  | { kind: "call"; step: number; name: string; input: unknown }
+  | { kind: "result"; step: number; isError?: boolean; preview: string };
 
 // A conversation as shown in the sidebar.
 export interface Conversation {
@@ -110,25 +117,69 @@ export async function getConversation(id: string): Promise<Conversation | null> 
 
 // --- Chat streaming --------------------------------------------------------
 
-// POST one turn and consume the Server-Sent Events reply. Because this is a
-// POST (EventSource only does GET), we read the response body stream and parse
-// the SSE framing ourselves — the mirror image of the server's parser: read
-// bytes, buffer across reads, split on the blank line between events, pull out
-// `event:` / `data:`. `onToken` fires for each text chunk.
-export async function streamChat(
+// A tool the model wants the BROWSER to run (the server can't). The server ends
+// the response with one of these; we run it and POST the result back.
+export interface ClientToolCall {
+  id: string;
+  name: string;
+  input: unknown;
+}
+
+export interface ClientToolResult {
+  toolCallId: string;
+  content: string;
+  isError?: boolean;
+}
+
+// What a stream tells the UI. `onClientToolCalls` fires when the turn PAUSES
+// waiting on browser-side tools; the caller runs them and calls
+// submitToolResults to continue.
+export interface StreamHandlers {
+  onToken: (text: string) => void;
+  onStep?: (step: ChatStep) => void;
+  onClientToolCalls?: (calls: ClientToolCall[]) => void;
+}
+
+// POST one turn and consume the Server-Sent Events reply.
+export function streamChat(
   request: ChatRequest,
-  onToken: (text: string) => void,
+  handlers: StreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch("/api/chat", {
+  return postAndReadSse("/api/chat", request, handlers, signal);
+}
+
+// Continue a paused turn: send the browser-side tool results; the reply is the
+// continuation of the same assistant message, as another SSE stream.
+export function submitToolResults(
+  assistantMessageId: string,
+  results: ClientToolResult[],
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  return postAndReadSse("/api/chat/tool-results", { assistantMessageId, results }, handlers, signal);
+}
+
+// Because these are POSTs (EventSource only does GET), we read the response
+// body stream and parse the SSE framing ourselves — the mirror image of the
+// server's parser: read bytes, buffer across reads, split on the blank line
+// between events, pull out `event:` / `data:`.
+async function postAndReadSse(
+  path: string,
+  body: unknown,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch(path, {
     method: "POST",
     headers: { "content-type": "application/json" },
     credentials: "include",
-    body: JSON.stringify(request),
+    body: JSON.stringify(body),
     signal,
   });
   if (!res.ok || !res.body) {
-    throw new Error(`chat request failed (${res.status})`);
+    const detail = await res.json().then((d) => d?.error).catch(() => undefined);
+    throw new Error(detail ?? `chat request failed (${res.status})`);
   }
 
   const reader = res.body.getReader();
@@ -140,13 +191,13 @@ export async function streamChat(
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    const events = buffer.split("\n\n");
-    buffer = events.pop() ?? ""; // keep the last, possibly-incomplete event
+    const rawEvents = buffer.split("\n\n");
+    buffer = rawEvents.pop() ?? ""; // keep the last, possibly-incomplete event
 
-    for (const chunk of events) {
+    for (const rawEvent of rawEvents) {
       let event = "message";
       let data = "";
-      for (const line of chunk.split("\n")) {
+      for (const line of rawEvent.split("\n")) {
         if (line.startsWith("event:")) event = line.slice(6).trim();
         else if (line.startsWith("data:")) data += line.slice(5).trim();
       }
@@ -155,7 +206,13 @@ export async function streamChat(
       const payload = JSON.parse(data);
       if (event === "token") {
         // Guard on a string so stray empty tokens never append "undefined".
-        if (typeof payload.text === "string") onToken(payload.text);
+        if (typeof payload.text === "string") handlers.onToken(payload.text);
+      } else if (event === "tool_call") {
+        handlers.onStep?.({ kind: "call", step: payload.step, name: payload.name, input: payload.input });
+      } else if (event === "tool_result") {
+        handlers.onStep?.({ kind: "result", step: payload.step, isError: payload.isError, preview: payload.preview });
+      } else if (event === "client_tool_request") {
+        handlers.onClientToolCalls?.(payload.calls as ClientToolCall[]);
       } else if (event === "error") {
         throw new Error(payload.message ?? "stream error");
       }

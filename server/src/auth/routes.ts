@@ -14,7 +14,7 @@ import {
   createUser,
   deleteSession,
   findUserByEmail,
-} from "./repo";
+} from "../db/users";
 import { makeRequireAuth } from "./middleware";
 import {
   clearSessionCookie,

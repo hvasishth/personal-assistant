@@ -1,8 +1,9 @@
-// Data access for `facts` — the per-user memory store. Plain parameterized SQL.
-// Embeddings are passed as pgvector literals ('[0.1,0.2,...]') and cast with
-// ::vector; cosine distance uses the <=> operator (0 = identical).
+// Data access for `facts` — the per-user distilled-memory store. Plain
+// parameterized SQL. Embeddings are passed as pgvector literals ('[0.1,...]',
+// see ./vector) and cast ::vector; cosine distance uses <=> (0 = identical).
 
-import type { Pool } from "../db";
+import type { Pool } from "./index";
+import { toVectorLiteral } from "./vector";
 
 export interface FactRow {
   id: string; // BIGINT -> string
@@ -13,11 +14,6 @@ export interface FactRow {
 
 export interface FactMatch extends FactRow {
   distance: number; // cosine distance from the query (0 = identical)
-}
-
-// pgvector wants a literal like '[0.1,0.2,0.3]'.
-export function toVectorLiteral(vec: number[]): string {
-  return `[${vec.join(",")}]`;
 }
 
 export async function insertFact(
@@ -66,7 +62,7 @@ export async function searchSimilarLiveFacts(
   limit: number,
 ): Promise<LiveFactMatch[]> {
   const { rows } = await pool.query<LiveFactMatch>(
-    `SELECT id, user_id, content, subject, created_at,
+    `SELECT id, user_id, content, subject, created_at::text AS created_at,
             embedding <=> $2::vector AS distance
        FROM facts
       WHERE user_id = $1
@@ -101,7 +97,7 @@ export async function searchSimilarFacts(
   limit: number,
 ): Promise<FactMatch[]> {
   const { rows } = await pool.query<FactMatch>(
-    `SELECT id, user_id, content, created_at,
+    `SELECT id, user_id, content, created_at::text AS created_at,
             embedding <=> $2::vector AS distance
        FROM facts
       WHERE user_id = $1 AND embedding IS NOT NULL
@@ -121,7 +117,7 @@ export async function searchFactsByText(
   limit: number,
 ): Promise<FactRow[]> {
   const { rows } = await pool.query<FactRow>(
-    `SELECT id, user_id, content, created_at
+    `SELECT id, user_id, content, created_at::text AS created_at
        FROM facts
       WHERE user_id = $1
         AND content_tsv @@ plainto_tsquery('english', $2)
@@ -137,7 +133,7 @@ export async function listFacts(
   userId: string,
 ): Promise<FactRow[]> {
   const { rows } = await pool.query<FactRow>(
-    `SELECT id, user_id, content, created_at
+    `SELECT id, user_id, content, created_at::text AS created_at
        FROM facts WHERE user_id = $1 ORDER BY created_at DESC`,
     [userId],
   );

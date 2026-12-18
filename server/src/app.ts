@@ -6,14 +6,16 @@ import express, {
 } from "express";
 import type { Config } from "./config";
 import type { LLMProvider } from "./llm/types";
-import { createProvider } from "./llm";
+import { createLlmProvider } from "./llm";
 import { makeChatRoute } from "./routes/chat";
+import { makeChatToolResultsRoute } from "./routes/chatToolResults";
 import { makeConversationsRouter } from "./routes/conversations";
 import { createPool, type Pool } from "./db";
 import { createEmbeddingProvider } from "./embeddings";
 import type { EmbeddingProvider } from "./embeddings/types";
 import { makeAuthRouter } from "./auth/routes";
-import { makeRequireAuth } from "./auth/middleware";
+import { makeRequireAuth, makeRequireAdmin } from "./auth/middleware";
+import { makeAdminRouter, adminPageHandler } from "./routes/admin";
 import { log } from "./logger";
 
 // Build the Express application.
@@ -25,9 +27,9 @@ import { log } from "./logger";
 // build it from config.
 export function createApp(
   config: Config,
-  provider: LLMProvider = createProvider(config),
+  llmProvider: LLMProvider = createLlmProvider(config),
   pool: Pool = createPool(config.databaseUrl),
-  embeddings: EmbeddingProvider = createEmbeddingProvider(config),
+  embeddingProvider: EmbeddingProvider = createEmbeddingProvider(config),
 ): Express {
   const app = express();
 
@@ -37,7 +39,7 @@ export function createApp(
 
   // Liveness probe. Useful for curl right now and for Docker health checks later.
   app.get("/health", (_req: Request, res: Response) => {
-    res.json({ status: "ok", provider: config.provider, model: config.model });
+    res.json({ status: "ok", provider: config.llmProviderName, model: config.llmModel });
   });
 
   // Auth (Step 4): signup / login / logout / me.
@@ -48,10 +50,25 @@ export function createApp(
   // session cookie is required; requireAuth short-circuits with 401 otherwise,
   // so the handler only runs when authed (and req.userId is set).
   const requireAuth = makeRequireAuth(pool);
-  app.post("/api/chat", requireAuth, makeChatRoute(provider, pool, embeddings));
+  app.post("/api/chat", requireAuth, makeChatRoute(llmProvider, pool, embeddingProvider));
+  // Browser-side tool results: resumes an agent turn that paused on a client tool.
+  app.post(
+    "/api/chat/tool-results",
+    requireAuth,
+    makeChatToolResultsRoute(llmProvider, pool, embeddingProvider),
+  );
 
   // Conversation list + history for the sidebar (Step 4), also behind auth.
   app.use("/api/conversations", requireAuth, makeConversationsRouter(pool));
+
+  // Admin inspector (/admin + /api/admin). The data endpoints require an ADMIN
+  // session: requireAdmin returns 401 when not signed in, 403 when signed in as
+  // a non-admin. The page itself is only a shell (a login form + tables, no data
+  // baked in), so it is served without auth. Mint an admin with
+  // `npm run admin -- create`; a normal signup is never an admin.
+  const requireAdmin = makeRequireAdmin(pool);
+  app.get("/admin", adminPageHandler);
+  app.use("/api/admin", requireAdmin, makeAdminRouter(pool));
 
   // Anything unmatched falls through to here -> 404.
   app.use((_req: Request, res: Response) => {

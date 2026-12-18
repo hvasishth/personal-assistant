@@ -50,36 +50,75 @@ export async function* parseAnthropicStream(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let currentToolCall: {id: string, name: string, input: string}|null = null;
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n\n');
-    buffer = lines.pop() ?? '';   // last piece may be a half-received event
-    for (const line of lines) {
-      if (line.startsWith('event:')) {
-        const [eventLine, data] = line.split('data:');
-        const event = eventLine?.split(':')?.[1]?.trim();
-        const parsedData = data ? JSON.parse(data) : undefined;
-        const partToSendToClient = parsedData? parsedData.delta?.text : '';
-        log.trace('anthropic sse block:', JSON.stringify(line));
-        if (event === 'message_start') {
-          continue;
-        } else if (event === 'content_block_start') {
-          continue;
-        } else if (event === 'content_block_delta') {
-          if (parsedData?.delta?.type === 'text_delta') {
-            yield { type: 'text', text: partToSendToClient };
+    const eventBlocks = buffer.split('\n\n');
+    buffer = eventBlocks.pop() ?? '';   // last piece may be a half-received event
+    for (const eventBlock of eventBlocks) {
+      let event: string = '';
+      let dataParts: string[] = [];
+      const lines = eventBlock.split('\n');
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          event = line.slice(6);
+          if (event.startsWith(' ')) {
+            event = event.slice(1);
           }
-        } else if (event === 'ping') {
           continue;
-        } else if (event === 'content_block_stop') {
-          continue;
-        } else if (event === 'message_stop') {
-          yield { type: 'done' };
-        } else if (event === 'error') {
-          yield { type: 'error', message: data? JSON.parse(data)?.error?.message ?? '': '' };
         }
+        if (line.startsWith(':')) {
+          continue;
+        }
+        if (line.startsWith('data:')) {
+          let dataPart = line.slice(5)
+          dataParts.push(dataPart.startsWith(' ')? dataPart.slice(1): dataPart);
+        }
+      }
+      const data = dataParts.join('\n');
+      const parsedData = data ? JSON.parse(data) : undefined;
+
+
+      const deltaText = parsedData ? parsedData.delta?.text : '';
+      log.trace('anthropic sse block:', JSON.stringify(eventBlock));
+      if (event === 'message_start') {
+        continue;
+      } else if (event === 'content_block_start') {
+        if (parsedData?.content_block?.type === 'tool_use') {
+          currentToolCall = {id: parsedData.content_block.id, name: parsedData.content_block.name, input: '' };
+        }
+        continue;
+      } else if (event === 'content_block_delta') {
+        if (parsedData?.delta?.type === 'text_delta') {
+          yield { type: 'text', text: deltaText };
+        }
+        if (parsedData?.delta?.type === 'input_json_delta') {
+          if (!currentToolCall) {
+            // unexpected response. Ignore.
+            continue;
+          }
+          currentToolCall.input += parsedData.delta.partial_json?? '';
+          continue;
+        }
+      } else if (event === 'ping') {
+        continue;
+      } else if (event === 'content_block_stop') {
+        if (currentToolCall) {
+          // At this point we have a full toolcall. 
+          const raw = currentToolCall.input.trim();
+          const input = raw ? JSON.parse(raw) : {};
+          yield { type: 'tool_use', id: currentToolCall.id, name: currentToolCall.name, input };
+          currentToolCall = null;
+        }
+        continue;
+      } else if (event === 'message_stop') {
+        yield { type: 'done' };
+        return;
+      } else if (event === 'error') {
+        yield { type: 'error', message: data ? JSON.parse(data)?.error?.message ?? '' : '' };
+        return;
       }
     }
   }

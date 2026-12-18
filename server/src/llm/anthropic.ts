@@ -33,6 +33,17 @@ export function createAnthropicProvider(
         max_tokens: opts.maxTokens ?? 1024,
         stream: true,
         ...(system ? { system } : {}),
+        // Tools, when the caller passes them: the model may answer with
+        // `tool_use` content blocks instead of (or alongside) text. NOTE: for
+        // the real provider to drive the agent loop, parseAnthropicStream (your
+        // piece) must emit `tool_use` stream events — it accumulates the
+        // content_block_start(tool_use) + input_json_delta chunks and yields
+        // { type: "tool_use", id, name, input } once the block closes, plus the
+        // message_delta stop_reason on the final `done`. The fake provider
+        // already does this, so you can build the loop against it first.
+        ...(opts.tools && opts.tools.length > 0 ? { tools: opts.tools } : {}),
+        // ChatMessage.content is a string OR content blocks (text / tool_use /
+        // tool_result); Anthropic accepts both shapes, so pass it straight through.
         messages: turns.map((m) => ({ role: m.role, content: m.content })),
       });
       const response = await fetch(API_URL, {

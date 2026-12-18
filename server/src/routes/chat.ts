@@ -4,16 +4,41 @@ import type { Pool } from "../db";
 import type { EmbeddingProvider } from "../embeddings/types";
 import {
   getOrCreateConversation,
+  touchConversation,
+} from "../db/conversations";
+import {
   insertUserMessage,
   findMessageById,
   loadHistory,
   upsertAssistantMessage,
-  touchConversation,
-} from "../conversations/repo";
+} from "../db/messages";
 import { autoTitleConversation } from "../conversations/title";
 import { extractAndStoreFacts } from "../memory/extract";
-import { buildPromptMessages } from "../memory/retrieval";
+import { buildPromptMessages, toChatMessages } from "../memory/retrieval";
+import { runAgent } from "../agent/loop";
+import {
+  agentEventCallbacks,
+  settleAgentOutcome,
+  embedTurnIntoCorpus,
+  persistAssistantReply,
+} from "../agent/turn";
+import { setTurnEmbedding } from "../db/messages";
 import { log } from "../logger";
+
+// System prompt for agent mode. It describes the CAPABILITY and the policy, not
+// a list of tool names — the tools themselves (names, descriptions, schemas) are
+// passed to the model via the `tools` parameter, which is the source of truth.
+// Keeping this tool-agnostic means it stays correct as tools are added, split,
+// or supplied dynamically (e.g. connected MCP servers) without rewriting it.
+const AGENT_SYSTEM =
+  "You are a helpful personal assistant. You have tools for searching the " +
+  "user's memory — their durable profile facts and their conversation/notes " +
+  "history. Whenever answering needs information about the user or what was " +
+  "said or decided, use the appropriate tool: search, read the results, and " +
+  "search again with a refined query or a narrower time window if needed. " +
+  "Prefer the retrieved material over assumptions, cite the ids you rely on, " +
+  "and if nothing relevant turns up, say so plainly. If you truly need " +
+  "something only the user can tell you, ask them with the ask_user tool.";
 
 // POST /api/chat
 //   body: { conversationId: string,
@@ -33,18 +58,19 @@ interface ChatRequestBody {
   conversationId?: unknown;
   message?: { id?: unknown; content?: unknown };
   assistantMessageId?: unknown;
+  mode?: unknown; // "agent" selects the tool-calling loop; default is always-RAG chat
 }
 
 export function makeChatRoute(
-  provider: LLMProvider,
+  llmProvider: LLMProvider,
   pool: Pool,
-  embeddings: EmbeddingProvider,
+  embeddingProvider: EmbeddingProvider,
 ) {
   return async function chat(req: Request, res: Response): Promise<void> {
     const body = (req.body ?? {}) as ChatRequestBody;
     const conversationId =
       typeof body.conversationId === "string" ? body.conversationId : undefined;
-    const messageId =
+    const userMessageId =
       typeof body.message?.id === "string" ? body.message.id : undefined;
     const content =
       typeof body.message?.content === "string" ? body.message.content : undefined;
@@ -52,9 +78,10 @@ export function makeChatRoute(
       typeof body.assistantMessageId === "string"
         ? body.assistantMessageId
         : undefined;
+    const mode = body.mode === "agent" ? "agent" : "chat";
     const userId = req.userId;
 
-    if (!conversationId || !messageId || !content || !assistantMessageId) {
+    if (!conversationId || !userMessageId || !content || !assistantMessageId) {
       res.status(400).json({
         error:
           "body must be { conversationId, message: { id, content }, assistantMessageId }",
@@ -77,15 +104,19 @@ export function makeChatRoute(
 
     // Persist the user's turn. Idempotent on the message id: a duplicate
     // request inserts nothing the second time.
-    await insertUserMessage(pool, { id: messageId, conversationId, content });
+    await insertUserMessage(pool, { id: userMessageId, conversationId, content });
 
     // Background memory extraction (Step 5): distill durable facts from the
     // user's message and store them for later retrieval. Fire-and-forget — it
     // owns its errors and must never delay or break the chat response.
     void extractAndStoreFacts(
-      { pool, provider, embeddings },
-      { userId, content, sourceMessageId: messageId },
+      { pool, llmProvider, embeddingProvider },
+      { userId, content, sourceMessageId: userMessageId },
     );
+
+    // Also embed this user turn into the recall corpus so future questions can
+    // retrieve it semantically (not just lexically). Background, like above.
+    void embedTurnIntoCorpus(pool, embeddingProvider, userMessageId, content);
 
     // SSE handshake. These headers turn the response into an event stream the
     // browser keeps open.
@@ -95,7 +126,7 @@ export function makeChatRoute(
       Connection: "keep-alive",
     });
 
-    const send = (event: string, data: unknown): void => {
+    const sendEvent = (event: string, data: unknown): void => {
       log.trace("sse ->", event, data);
       res.write(`event: ${event}\n`);
       res.write(`data: ${JSON.stringify(data)}\n\n`);
@@ -106,54 +137,77 @@ export function makeChatRoute(
     // spending another LLM call. An 'incomplete' turn (a reply whose stream
     // dropped last time) is NOT replayed — we fall through and regenerate it,
     // so the user never gets a truncated answer served back as final.
-    const existingAssistant = await findMessageById(pool, assistantMessageId);
-    if (existingAssistant && existingAssistant.status === "complete") {
+    const existingReply = await findMessageById(pool, assistantMessageId);
+    if (existingReply && existingReply.status === "complete") {
       log.debug("chat replay:", assistantMessageId);
-      send("token", { text: existingAssistant.content });
-      send("done", { usage: null, replayed: true });
+      sendEvent("token", { text: existingReply.content });
+      sendEvent("done", { usage: null, replayed: true });
       // A replayed turn still ensures the conversation gets titled — covers the
       // case where the original turn's titling was missed (it failed, or the
       // first attempt dropped before it ran). No-ops if already titled.
-      void autoTitleConversation(pool, provider, conversationId, content);
+      void autoTitleConversation(pool, llmProvider, conversationId, content);
       res.end();
       return;
     }
 
     // If the browser goes away, abort the upstream LLM request too so we don't
     // keep paying for tokens no one will read.
-    const ac = new AbortController();
-    res.on("close", () => ac.abort());
+    const abortController = new AbortController();
+    res.on("close", () => abortController.abort());
 
-    // Retrieval + prompt assembly (Step 5) — buildPromptMessages is YOUR piece.
-    // Today it returns the history verbatim; it's where retrieval plugs in.
+    // Retrieval + generation. Two modes:
+    //   - "chat" (default): one retrieval-grounded completion (always-RAG).
+    //   - "agent": the model drives search_memory tool calls in a loop.
     const history = await loadHistory(pool, conversationId);
-    const promptMessages = await buildPromptMessages(
-      { pool, embeddings },
-      { userId, conversationId, history, userMessage: content },
-    );
 
-    log.debug("chat request:", promptMessages.length, "message(s) in context");
-
-    let full = "";
+    let replyText = "";
     let completed = false;
     try {
-      for await (const ev of provider.streamChat(promptMessages, {
-        signal: ac.signal,
-      })) {
-        if (ev.type === "text") {
-          full += ev.text;
-          send("token", { text: ev.text });
-        } else if (ev.type === "done") {
-          completed = true;
-          send("done", { usage: ev.usage ?? null });
-        } else {
-          send("error", { message: ev.message });
+      if (mode === "agent") {
+        // Agentic path. runAgent (agent/loop.ts) owns the loop; we forward its
+        // text as `token` events and its tool activity as `tool_call` /
+        // `tool_result` events. History excludes the just-inserted current turn
+        // — runAgent appends userMessage itself. (Abort isn't threaded through
+        // runAgent yet, so a disconnect won't cancel an in-flight agent run.)
+        const prior = toChatMessages(history.filter((m) => m.id !== userMessageId));
+        const outcome = await runAgent(
+          { pool, llmProvider, embeddingProvider },
+          { userId, system: AGENT_SYSTEM, history: prior, userMessage: content, clientTools: true },
+          agentEventCallbacks(sendEvent, (t) => (replyText += t)),
+        );
+        // Paused on a browser-side tool -> state is parked in the DB and the
+        // browser is told what to run; complete -> the turn is done.
+        ({ completed } = await settleAgentOutcome(
+          pool,
+          outcome,
+          { assistantMessageId, conversationId, userId, replyText },
+          sendEvent,
+        ));
+      } else {
+        // buildPromptMessages is YOUR piece — retrieval plugs in there.
+        const promptMessages = await buildPromptMessages(
+          { pool, embeddingProvider, llmProvider },
+          { userId, conversationId, history, userMessage: content, currentMessageId: userMessageId },
+        );
+        log.debug("chat request:", promptMessages.length, "message(s) in context");
+        for await (const ev of llmProvider.streamChat(promptMessages, {
+          signal: abortController.signal,
+        })) {
+          if (ev.type === "text") {
+            replyText += ev.text;
+            sendEvent("token", { text: ev.text });
+          } else if (ev.type === "done") {
+            completed = true;
+            sendEvent("done", { usage: ev.usage ?? null });
+          } else if (ev.type === "error") {
+            sendEvent("error", { message: ev.message });
+          }
         }
       }
     } catch (err) {
       // A thrown error (e.g. the parser stub, or an aborted fetch) lands here.
-      if (!ac.signal.aborted) {
-        send("error", {
+      if (!abortController.signal.aborted) {
+        sendEvent("error", {
           message: err instanceof Error ? err.message : "stream failed",
         });
       }
@@ -167,15 +221,16 @@ export function makeChatRoute(
       // partial (aborted/errored/dropped mid-stream) is saved 'incomplete' and
       // regenerated on retry, not replayed. Nothing streamed (full === "")
       // means the failure was before any text — the user turn is already stored.
-      if (full) {
+      if (replyText) {
         try {
-          await upsertAssistantMessage(pool, {
+          // (Also embeds a completed reply into the recall corpus, in the
+          // background, so later recall can surface what the assistant said.)
+          await persistAssistantReply(pool, embeddingProvider, {
             id: assistantMessageId,
             conversationId,
-            content: full,
-            status: completed ? "complete" : "incomplete",
+            content: replyText,
+            completed,
           });
-          await touchConversation(pool, conversationId);
         } catch (err) {
           log.error("failed to persist assistant message:", err);
         }
@@ -186,8 +241,8 @@ export function makeChatRoute(
       // never holds the response open. The client learns the title by polling
       // GET /api/conversations/:id. autoTitleConversation owns its errors, so
       // this never rejects.
-      if (completed && full) {
-        void autoTitleConversation(pool, provider, conversationId, content);
+      if (completed && replyText) {
+        void autoTitleConversation(pool, llmProvider, conversationId, content);
       }
 
       res.end();

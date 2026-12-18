@@ -1,0 +1,71 @@
+{
+  // Debug configs for Cursor / VS Code. These run the TypeScript CLIs under the
+  // Node debugger via `node --import tsx` — NOT the `tsx` binary, which forks a
+  // child process the debugger can't attach to, so breakpoints wouldn't bind.
+  // Set breakpoints in src/agent/loop.ts, search.ts, tools.ts, then F5.
+  //
+  // Note: the DB must be up (the agent hits Postgres) — run `make db-up` first.
+  "version": "0.2.0",
+  "inputs": [
+    {
+      "id": "question",
+      "type": "promptString",
+      "description": "Question for the agent",
+      "default": "what did we decide about the budget and the launch date?"
+    }
+  ],
+  "configurations": [
+    {
+      "name": "Agent — fake (offline)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/server/src/cli/agent.ts",
+      "args": ["${input:question}", "--user", "eval@local"],
+      "cwd": "${workspaceFolder}/server",
+      "runtimeArgs": ["--import", "tsx", "--env-file-if-exists=../.env"],
+      "env": {
+        "ADVISOR_PROVIDER": "fake",
+        "ADVISOR_EMBEDDING_PROVIDER": "fake"
+      },
+      "console": "integratedTerminal",
+      "sourceMaps": true,
+      "skipFiles": ["<node_internals>/**", "${workspaceFolder}/**/node_modules/**"]
+    },
+    {
+      "name": "Agent — real (Anthropic + Voyage)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/server/src/cli/agent.ts",
+      "args": ["${input:question}", "--user", "eval@local"],
+      "cwd": "${workspaceFolder}/server",
+      "runtimeArgs": ["--import", "tsx", "--env-file-if-exists=../.env"],
+      "env": {
+        "ADVISOR_PROVIDER": "anthropic",
+        "ADVISOR_EMBEDDING_PROVIDER": "voyage",
+        "ADVISOR_MODEL": "claude-sonnet-5-5"
+      },
+      "console": "integratedTerminal",
+      "sourceMaps": true,
+      "skipFiles": ["<node_internals>/**", "${workspaceFolder}/**/node_modules/**"]
+    },
+    {
+      "name": "Debug current TS file (tsx)",
+      "type": "node",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}/server",
+      "runtimeArgs": ["--import", "tsx", "--env-file-if-exists=../.env"],
+      "console": "integratedTerminal",
+      "sourceMaps": true,
+      "skipFiles": ["<node_internals>/**", "${workspaceFolder}/**/node_modules/**"]
+    },
+    {
+      "name": "Attach to running server (:9229)",
+      "type": "node",
+      "request": "attach",
+      "port": 9229,
+      "restart": true,
+      "skipFiles": ["<node_internals>/**", "${workspaceFolder}/**/node_modules/**"]
+    }
+  ]
+}

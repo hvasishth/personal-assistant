@@ -4,8 +4,8 @@ import {
   listConversations,
   findConversation,
   findConversationOwner,
-  loadHistory,
-} from "../conversations/repo";
+} from "../db/conversations";
+import { loadHistory } from "../db/messages";
 
 // Read endpoints that back the conversation sidebar. Mounted behind requireAuth
 // (see app.ts), so req.userId is always set here.
